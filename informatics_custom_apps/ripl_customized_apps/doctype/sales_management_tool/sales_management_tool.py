@@ -155,9 +155,17 @@ class SalesManagementTool(Document):
         self.validate_gate_entry_in_progress_only("Wrong Card Number correction")
 
         new_card = frappe.get_doc("Card Details", self.newcorrect_card_number)
-        if new_card.modified and new_card.modified > gate_entry_doc.creation:
-            frappe.throw(
-                "Selected Card has been recently freed AFTER Gate Entry creation. Not allowed."
+        if new_card.modified and new_card.modified == new_card.creation:
+            frappe.msgprint(
+                "Selected Card is created AFTER Gate Entry creation.",
+                title="Card Update Warning",
+                indicator="green",
+            )
+        elif new_card.modified and new_card.modified > gate_entry_doc.creation:
+            frappe.msgprint(
+                "Selected Card has been recently freed AFTER Gate Entry creation.",
+                title="Card Update Warning",
+                indicator="orange",
             )
         if new_card.branch != gate_entry_doc.branch:
             frappe.throw("Card belongs to different Plant")
