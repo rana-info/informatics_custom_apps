@@ -21,7 +21,7 @@ def get_page_data(filters=None):
     as_on = str(getdate(filters.get("date") or nowdate()))
 
     quarters = _get_active_quarters(as_on)
-    rows, items_map = _get_dispatch_rows(filters, as_on)
+    rows, items_map = _get_dispatch_rows(filters, as_on, quarters)
     allocations = _get_quarter_allocations(rows, items_map, quarters)
 
     return {
@@ -35,11 +35,16 @@ def get_page_data(filters=None):
 
 
 def _get_active_quarters(as_on):
+    """
+    Each quarter carries its parent supply year and a unique `key`
+    ("<supply year>|<quarter>") so Q1 of two different supply years never clash.
+    """
     quarters_meta = frappe.db.sql(
         """
-        SELECT quarter, start_date, end_date
+        SELECT parent AS supply_year, quarter, start_date, end_date
         FROM `tabEthanol Supply Quarter`
-        WHERE start_date <= %(as_on)s
+        WHERE parenttype = 'Ethanol Supply Year'
+          AND start_date <= %(as_on)s
         ORDER BY start_date ASC
         """,
         {"as_on": as_on},
@@ -49,7 +54,9 @@ def _get_active_quarters(as_on):
     as_on_d = getdate(as_on)
     quarters = [
         {
+            "supply_year": q.supply_year,
             "quarter": q.quarter,
+            "key": f"{q.supply_year}|{q.quarter}",
             "start_date": str(q.start_date),
             "end_date": str(q.end_date),
             "effective_end": str(min(getdate(q.end_date), as_on_d)),
@@ -60,9 +67,12 @@ def _get_active_quarters(as_on):
     if not quarters:
         qs_m = ((as_on_d.month - 1) // 3) * 3 + 1
         qs = datetime.date(as_on_d.year, qs_m, 1)
+        label = f"Q{(qs_m - 1) // 3 + 1} {as_on_d.year}"
         quarters = [
             {
-                "quarter": f"Q{(qs_m - 1) // 3 + 1} {as_on_d.year}",
+                "supply_year": "",
+                "quarter": label,
+                "key": label,
                 "start_date": str(qs),
                 "end_date": as_on,
                 "effective_end": as_on,
@@ -71,7 +81,25 @@ def _get_active_quarters(as_on):
     return quarters
 
 
-def _get_dispatch_rows(filters, as_on):
+def _resolve_quarter(fiscal_year, quarter, po_date, quarters):
+    """Tagged Fiscal Year + Quarter wins; otherwise bucket by PO date."""
+    quarter = (quarter or "").strip()
+    if fiscal_year and quarter:
+        for q in quarters:
+            if q["supply_year"] == fiscal_year and q["quarter"].strip().upper() == quarter.upper():
+                return q["key"], "tagged"
+        # tagged, but quarter not in the list (e.g. it starts after the as-on date)
+        return f"{fiscal_year}|{quarter}", "tagged"
+
+    d = getdate(po_date) if po_date else None
+    if d:
+        for q in quarters:
+            if getdate(q["start_date"]) <= d <= getdate(q["end_date"]):
+                return q["key"], "date"
+    return "", "date"
+
+
+def _get_dispatch_rows(filters, as_on, quarters):
     """
     One row per (Dispatch Order, Item).
 
@@ -110,6 +138,8 @@ def _get_dispatch_rows(filters, as_on):
             di.po_no,
             di.po_date,
             di.name          AS dispatch_order,
+            di.custom_ethanol_fiscal_year AS fiscal_year,
+            di.custom_quarter             AS tagged_quarter,
             dii.item_code,
             it.item_name,
             it.disabled      AS item_disabled,
@@ -149,6 +179,10 @@ def _get_dispatch_rows(filters, as_on):
         pending = order_qty - supplied
         item_name = r.item_name or r.item_code
 
+        quarter_key, quarter_source = _resolve_quarter(
+            r.fiscal_year, r.tagged_quarter, r.po_date, quarters
+        )
+
         rows.append(
             {
                 "company": r.company or "",
@@ -157,6 +191,9 @@ def _get_dispatch_rows(filters, as_on):
                 "po_no": r.po_no or "",
                 "po_date": str(r.po_date) if r.po_date else "",
                 "dispatch_order": r.dispatch_order,
+                "fiscal_year": r.fiscal_year or "",
+                "quarter_key": quarter_key,
+                "quarter_source": quarter_source,  # "tagged" or "date"
                 "item_code": r.item_code,
                 "item_name": item_name,
                 "order_qty": order_qty,
@@ -348,6 +385,7 @@ def _parse_supply_year(value):
 
 
 def _get_quarter_allocations(rows, items_map, quarters):
+    """Allocation buckets are keyed by quarter `key` (supply year|quarter)."""
     plants = sorted({r["plant"] for r in rows if r["plant"]})
     item_fields = {}
     for code, it in items_map.items():
@@ -380,17 +418,24 @@ def _get_quarter_allocations(rows, items_map, quarters):
     allocations = {code: {} for code in item_fields}
     for rec in recs:
         start, end = _parse_supply_year(rec.ethanol_supply_year)
-        if not start:
-            continue
         label = (rec.quarter or "").strip().upper()
         for q in quarters:
-            q_start = getdate(q["start_date"])
-            if not (start <= q_start <= end):
-                continue
-            idx = ((q_start.year - start.year) * 12 + q_start.month - start.month) // 3 + 1
-            if f"Q{idx}" != label:
-                continue
+            if q.get("supply_year"):
+                if q["supply_year"] != rec.ethanol_supply_year:
+                    continue
+                if q["quarter"].strip().upper() != label:
+                    continue
+            else:
+                # fallback quarter (no supply year configured): old date logic
+                if not start:
+                    continue
+                q_start = getdate(q["start_date"])
+                if not (start <= q_start <= end):
+                    continue
+                idx = ((q_start.year - start.year) * 12 + q_start.month - start.month) // 3 + 1
+                if f"Q{idx}" != label:
+                    continue
             for code, field in item_fields.items():
                 bucket = allocations[code]
-                bucket[q["quarter"]] = bucket.get(q["quarter"], 0.0) + flt(rec.get(field))
+                bucket[q["key"]] = bucket.get(q["key"], 0.0) + flt(rec.get(field))
     return allocations
