@@ -6,9 +6,13 @@ import traceback
 SEGMENT_FIELDNAME = "segment"
 WAREHOUSE_SEGMENT_FIELD = "custom_segment"
 
+# Field on Warehouse that holds the plant (used for the inter-plant case). Adjust to your site.
+WAREHOUSE_PLANT_FIELD = "custom_branch"
+
 APPLICABLE_TYPES = ["Material Transfer"]
 
 warehouse_cache = {}
+warehouse_plant_cache = {}
 
 
 def on_stock_entry_submit(doc, method=None):
@@ -72,14 +76,34 @@ def process_stock_entry(stock_entry_name):
             if not src_seg or not tgt_seg:
                 continue
 
-            if src_seg == tgt_seg:
+            # both warehouses must resolve to a GL account, and it must be the same one
+            if not src_gl or src_gl != tgt_gl:
                 continue
 
-            if src_gl != tgt_gl:
-                continue
+            if src_seg != tgt_seg:
+                # Case 1: same GL, different segments -> branch stays the row's branch
+                case = 1
+                src_branch = row.branch
+                tgt_branch = row.branch
+
+            else:
+                # Case 3: same GL, same segment, different plants of the same company
+                src_plant, src_company = get_warehouse_plant_and_company(row.s_warehouse)
+                tgt_plant, tgt_company = get_warehouse_plant_and_company(row.t_warehouse)
+
+                if src_company != se.company or tgt_company != se.company:
+                    continue
+
+                if not src_plant or not tgt_plant or src_plant == tgt_plant:
+                    continue
+
+                case = 3
+                src_branch = src_plant
+                tgt_branch = tgt_plant
 
             case1_rows.append(
                 frappe._dict({
+                    "case": case,
                     "item_code": row.item_code,
                     "qty": row.qty,
                     "amount": flt(row.amount),
@@ -91,6 +115,8 @@ def process_stock_entry(stock_entry_name):
                     "tgt_seg": tgt_seg,
                     "cost_center": row.cost_center,
                     "branch": row.branch,
+                    "src_branch": src_branch,
+                    "tgt_branch": tgt_branch,
                 })
             )
 
@@ -153,6 +179,11 @@ def process_stock_entry(stock_entry_name):
 
 
 def handle_case1(rows, se):
+    """
+    Builds ONE Journal Entry for all qualifying rows of the Stock Entry:
+      Case 1 (same GL, different segments)           -> segment moves, branch = row branch
+      Case 3 (same GL, same segment, different plant) -> branch (plant) moves, segment unchanged
+    """
 
     currency = frappe.get_cached_value(
         "Company",
@@ -177,8 +208,11 @@ def handle_case1(rows, se):
         je.posting_date = se.posting_date
         je.company = se.company
 
+        cases = sorted({row.case for row in rows})
         je.user_remark = (
-            f"Segment reallocation (Case 1 - same GL) for {se.name}"
+            "Segment/plant reallocation (Case "
+            + ", ".join(str(c) for c in cases)
+            + f") for {se.name}"
         )
 
         je.cheque_no = se.name
@@ -194,7 +228,7 @@ def handle_case1(rows, se):
                     "credit_in_account_currency": 0,
                     "account_currency": currency,
                     "cost_center": row.cost_center,
-                    "branch": row.branch,
+                    "branch": row.tgt_branch,
 
                     SEGMENT_FIELDNAME: row.tgt_seg
                 }
@@ -208,7 +242,7 @@ def handle_case1(rows, se):
                     "credit_in_account_currency": flt(row.amount, 2),
                     "account_currency": currency,
                     "cost_center": row.cost_center,
-                    "branch": row.branch,
+                    "branch": row.src_branch,
 
                     SEGMENT_FIELDNAME: row.src_seg
                 }
@@ -273,3 +307,29 @@ def get_warehouse_gl_and_segment(
         gl,
         seg
     )
+
+
+def get_warehouse_plant_and_company(warehouse):
+
+    if warehouse in warehouse_plant_cache:
+        return warehouse_plant_cache[warehouse]
+
+    wh = frappe.get_cached_value(
+        "Warehouse",
+        warehouse,
+        [
+            WAREHOUSE_PLANT_FIELD,
+            "company"
+        ],
+        as_dict=True
+    )
+
+    result = (
+        (wh.get(WAREHOUSE_PLANT_FIELD), wh.get("company"))
+        if wh
+        else (None, None)
+    )
+
+    warehouse_plant_cache[warehouse] = result
+
+    return result
