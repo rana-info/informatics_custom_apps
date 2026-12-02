@@ -16,8 +16,8 @@ class DispatchOrderBalancePage {
 		this.view_mode  = 'quarter';
 		this.show_zero  = true;
 		this.active_key = null;
-		this.selected_quarter = null;
-		this.expanded_quarters = new Set();
+		this.selected_quarter = null;   // quarter KEY ("<supply year>|<quarter>")
+		this.expanded_quarters = new Set(); // quarter KEYS
 
 		this._inject_styles();
 		this._build_layout();
@@ -327,7 +327,7 @@ class DispatchOrderBalancePage {
 	}
 
 	_build_quarter_pills(quarters) {
-		if (this.selected_quarter && !(quarters || []).some(q => q.quarter === this.selected_quarter)) {
+		if (this.selected_quarter && !(quarters || []).some(q => q.key === this.selected_quarter)) {
 			this.selected_quarter = null;
 		}
 		this.$qpills.empty();
@@ -340,10 +340,13 @@ class DispatchOrderBalancePage {
 				this._render_main();
 			});
 		for (const q of quarters) {
-			const $p = $(`<button class="dob3-qpill${this.selected_quarter === q.quarter ? ' dob3-active' : ''}">${_esc(q.quarter)}</button>`)
+			const label = q.supply_year
+				? `${q.quarter} (${q.start_date.slice(0, 4)}–${q.end_date.slice(2, 4)})`
+				: q.quarter;
+			const $p = $(`<button class="dob3-qpill${this.selected_quarter === q.key ? ' dob3-active' : ''}">${_esc(label)}</button>`)
 				.appendTo(this.$qpills).on('click', () => {
-					this.selected_quarter = q.quarter;
-					this.expanded_quarters.add(q.quarter);
+					this.selected_quarter = q.key;
+					this.expanded_quarters.add(q.key);
 					this.$qpills.find('.dob3-qpill').removeClass('dob3-active');
 					$p.addClass('dob3-active');
 					this._render_main();
@@ -405,7 +408,7 @@ class DispatchOrderBalancePage {
 
 				const quarters = this.data.quarters || [];
 				this.expanded_quarters = quarters.length
-					? new Set([quarters[quarters.length - 1].quarter])
+					? new Set([quarters[quarters.length - 1].key])
 					: new Set();
 
 				this._build_quarter_pills(this.data.quarters);
@@ -435,10 +438,11 @@ class DispatchOrderBalancePage {
 		</tr>`;
 	}
 
-	_alloc_for(item_code, labels) {
+	// `keys` = list of quarter keys ("<supply year>|<quarter>")
+	_alloc_for(item_code, keys) {
 		const a = (this.data.allocations || {})[item_code];
 		if (!a) return null;
-		return labels.reduce((sum, l) => sum + (a[l] || 0), 0);
+		return keys.reduce((sum, k) => sum + (a[k] || 0), 0);
 	}
 
 	_render_main() {
@@ -458,7 +462,7 @@ class DispatchOrderBalancePage {
 	_visible_quarters() {
 		const quarters = this.data.quarters || [];
 		return this.selected_quarter
-			? quarters.filter(q => q.quarter === this.selected_quarter)
+			? quarters.filter(q => q.key === this.selected_quarter)
 			: quarters;
 	}
 
@@ -473,7 +477,8 @@ class DispatchOrderBalancePage {
 		}
 
 		for (const q of quarters) {
-			const q_rows = all_rows.filter(r => r.po_date && r.po_date >= q.start_date && r.po_date <= q.effective_end);
+			// tagged Fiscal Year + Quarter wins; otherwise resolved by PO date on the server
+			const q_rows = all_rows.filter(r => r.quarter_key === q.key);
 			if (!q_rows.length && !this.show_zero) continue;
 			this._render_quarter_block($wrap, q, q_rows);
 		}
@@ -483,14 +488,14 @@ class DispatchOrderBalancePage {
 
 	_render_quarter_block($wrap, q, q_rows) {
 		const agg = _agg(q_rows);
-		const expanded = this.expanded_quarters.has(q.quarter);
+		const expanded = this.expanded_quarters.has(q.key);
 
 		const $block = $(`<div class="dob3-qblock"></div>`).appendTo($wrap);
 
 		const $hdr = $(`<div class="dob3-qhdr${expanded ? ' dob3-qhdr-open' : ''}">
 			<span class="dob3-qchev">›</span>
 			<i class="fa fa-calendar" style="opacity:.7;"></i>
-			<span>${_esc(q.quarter)}</span>
+			<span>${_esc(q.quarter)}${q.supply_year ? ` <span style="font-weight:500;opacity:.7;">· ${_esc(q.supply_year)}</span>` : ''}</span>
 			<span style="font-size:11px;opacity:.7;">${q.start_date} → ${q.effective_end}</span>
 			<div class="dob3-qhdr-right">
 				<span class="dob3-badge dob3-badge-hint">Ordered: ${_n(agg.order)}</span>
@@ -500,10 +505,10 @@ class DispatchOrderBalancePage {
 		</div>`).appendTo($block);
 
 		$hdr.on('click', () => {
-			if (this.expanded_quarters.has(q.quarter)) {
-				this.expanded_quarters.delete(q.quarter);
+			if (this.expanded_quarters.has(q.key)) {
+				this.expanded_quarters.delete(q.key);
 			} else {
-				this.expanded_quarters.add(q.quarter);
+				this.expanded_quarters.add(q.key);
 			}
 			this._render_main();
 		});
@@ -517,7 +522,7 @@ class DispatchOrderBalancePage {
 		const present = new Set(item_entries.map(e => e.key));
 		(this.data.items || []).forEach(it => {
 			if (present.has(it.item_code)) return;
-			if (this._alloc_for(it.item_code, [q.quarter])) {
+			if (this._alloc_for(it.item_code, [q.key])) {
 				item_entries.push({ key: it.item_code, label: it.item_name || it.item_code, rows: [], agg: _agg([]) });
 			}
 		});
@@ -531,13 +536,13 @@ class DispatchOrderBalancePage {
 		const $tbl_wrap = $(`<div class="dob3-table-wrap" style="border-radius:0;border:none;border-top:2px solid #aab8c3;"></div>`).appendTo($block);
 		const $tbody = $(`<table class="dob3-sumtbl"><thead>${this._th('Item', true)}</thead><tbody></tbody></table>`).appendTo($tbl_wrap).find('tbody');
 
-		const q_key = q.quarter;
+		const q_key = q.key;
 		let alloc_total = 0, has_alloc = false;
 		visible_items.forEach(e => {
 			const a   = e.agg;
 			const epc = _pend_cls(a.pending);
 			const composite_key = q_key + '|||' + e.key;
-			const alloc = this._alloc_for(e.key, [q.quarter]);
+			const alloc = this._alloc_for(e.key, [q.key]);
 			alloc_total += alloc || 0;
 			has_alloc = has_alloc || alloc != null;
 			const is_active = this.active_key === composite_key;
@@ -625,10 +630,7 @@ class DispatchOrderBalancePage {
 
 	_render_item_mode(all_rows) {
 		const filter_rows = this.selected_quarter
-			? (() => {
-				const q = (this.data.quarters || []).find(x => x.quarter === this.selected_quarter);
-				return q ? all_rows.filter(r => r.po_date && r.po_date >= q.start_date && r.po_date <= q.effective_end) : all_rows;
-			  })()
+			? all_rows.filter(r => r.quarter_key === this.selected_quarter)
 			: all_rows;
 
 		const item_entries = Object.entries(_group(filter_rows, r => r.item_code)).map(([ic, i_rows]) => ({
@@ -652,7 +654,7 @@ class DispatchOrderBalancePage {
 	_render_item_summary_table($wrap, entries) {
 		let totals = { order:0, supplied:0, pending:0 };
 		let alloc_total = 0, has_alloc = false;
-		const q_labels = this._visible_quarters().map(q => q.quarter);
+		const q_keys = this._visible_quarters().map(q => q.key);
 		let body = '';
 
 		entries.forEach(e => {
@@ -660,7 +662,7 @@ class DispatchOrderBalancePage {
 			totals.order    += a.order;
 			totals.supplied += a.supplied;
 			totals.pending  += a.pending;
-			const alloc = this._alloc_for(e.key, q_labels);
+			const alloc = this._alloc_for(e.key, q_keys);
 			alloc_total += alloc || 0;
 			has_alloc = has_alloc || alloc != null;
 			const pc        = _pend_cls(a.pending);
@@ -839,6 +841,8 @@ class DispatchOrderBalancePage {
 			<th class="tl">Dispatch Order</th>
 			<th class="tl">P.O. No</th>
 			<th class="tl">P.O. Date</th>
+			<th class="tl">Fiscal Year</th>
+			<th class="tl">Quarter</th>
 			<th>Order Qty</th>
 			<th>Supplied Qty</th>
 			<th>Pending Qty</th>
@@ -854,6 +858,8 @@ class DispatchOrderBalancePage {
 				<td class="tl"><a href="/app/dispatch-order/${_esc(r.dispatch_order)}" target="_blank">${_esc(r.dispatch_order)}</a></td>
 				<td class="tl">${_esc(r.po_no)}</td>
 				<td class="tl">${r.po_date ? frappe.datetime.str_to_user(r.po_date) : ''}</td>
+				<td class="tl">${_esc(r.fiscal_year)}</td>
+				<td class="tl">${_esc(_qlabel(r.quarter_key))}</td>
 				<td>${_n(r.order_qty)}</td>
 				<td class="cv-sup">${_n(r.supplied_qty)}</td>
 				<td class="${pc}">${_n(p)}</td>
@@ -865,7 +871,7 @@ class DispatchOrderBalancePage {
 		const ta = _agg(rows);
 		const tc = _pend_cls(ta.pending).replace('dob3-val-pend-', 'cv-pend-');
 		h += `<tr class="dob3-total">
-			<td colspan="4" class="tl"><strong>Total</strong></td>
+			<td colspan="6" class="tl"><strong>Total</strong></td>
 			<td>${_n(ta.order)}</td>
 			<td class="cv-sup">${_n(ta.supplied)}</td>
 			<td class="${tc}">${_n(ta.pending)}</td>
@@ -926,7 +932,8 @@ class DispatchOrderBalancePage {
 		const Sf = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFEBF3FF' } };
 
 		const hdrs = ['Item','Item Code','Plant','Customer','Dispatch Order',
-			'P.O. No','P.O. Date','Order Qty','Supplied Qty','Pending Qty','UOM'];
+			'P.O. No','P.O. Date','Fiscal Year','Quarter',
+			'Order Qty','Supplied Qty','Pending Qty','UOM'];
 
 		let r = 1;
 		ws.getRow(r).getCell(1).value = `Dispatch Order Balance — As on: ${as_on}`;
@@ -951,6 +958,8 @@ class DispatchOrderBalancePage {
 			xr.getCell(c++).value = row.dispatch_order;
 			xr.getCell(c++).value = row.po_no;
 			xr.getCell(c++).value = row.po_date ? frappe.datetime.str_to_user(row.po_date) : '';
+			xr.getCell(c++).value = row.fiscal_year || '';
+			xr.getCell(c++).value = _qlabel(row.quarter_key);
 			xr.getCell(c++).value = row.order_qty;
 			const sc = xr.getCell(c++); sc.value = row.supplied_qty; sc.fill = Sf;
 			const pc = xr.getCell(c++); pc.value = row.pending_qty;
@@ -964,7 +973,7 @@ class DispatchOrderBalancePage {
 			r += 1;
 		}
 
-		ws.columns.forEach((col, i) => { col.width = i < 7 ? 18 : 13; });
+		ws.columns.forEach((col, i) => { col.width = i < 9 ? 18 : 13; });
 		const buf = await wb.xlsx.writeBuffer();
 		_download_blob(buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 			`dispatch-order-balance-${as_on}.xlsx`);
@@ -1069,6 +1078,9 @@ function _agg(rows) {
 function _pend_cls(v) {
 	return v > 0 ? 'dob3-val-pend-pos' : v < 0 ? 'dob3-val-pend-neg' : 'dob3-val-pend-zero';
 }
+
+// "<supply year>|<quarter>" -> "<quarter>"
+function _qlabel(key) { return key ? String(key).split('|').pop() : ''; }
 
 function _n(v) { const n = parseFloat(v); return isNaN(n) ? '' : n.toFixed(3); }
 
