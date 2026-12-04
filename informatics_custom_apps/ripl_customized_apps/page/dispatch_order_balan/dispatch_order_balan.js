@@ -1,3 +1,6 @@
+const DOB_API = 'informatics_custom_apps.ripl_customized_apps.page.dispatch_order_balan.dispatch_order_balan';
+const DOB_UNASSIGNED = '__unassigned__';
+
 frappe.pages['dispatch-order-balan'].on_page_load = function (wrapper) {
 	const page = frappe.ui.make_app_page({
 		parent: wrapper,
@@ -12,12 +15,16 @@ class DispatchOrderBalancePage {
 		this.page       = page;
 		this.data       = null;
 		this._timer     = null;
-		this._req       = 0;
+		this._stimer    = null;
+		this._req       = 0;       // dispatch data request token
+		this._sreq      = 0;       // stock summary request token
+		this._last_key  = null;    // last filter set sent (dedupes refreshes)
 		this.view_mode  = 'quarter';
 		this.show_zero  = true;
 		this.active_key = null;
-		this.selected_quarter = null;   // quarter KEY ("<supply year>|<quarter>")
+		this.selected_quarter  = null;      // quarter KEY (quarter name inside the selected supply year)
 		this.expanded_quarters = new Set(); // quarter KEYS
+		this.by_q = {};                     // rows grouped by quarter key
 
 		this._inject_styles();
 		this._build_layout();
@@ -52,6 +59,7 @@ class DispatchOrderBalancePage {
 			background: #fff !important; outline: none !important;
 		}
 		.dob3-fi .link-btn { display: none !important; }
+		.dob3-fi-sy .form-control, .dob3-fi-sy .input-with-feedback { border-color: #3B6FE0 !important; font-weight: 600 !important; }
 
 		.dob3-mode { display: inline-flex; border: 1.5px solid #DDE3EE; border-radius: 7px; overflow: hidden; }
 		.dob3-mode button {
@@ -199,7 +207,6 @@ class DispatchOrderBalancePage {
 		.cv-pend-neg  { color: #D35400; font-weight: 700; background: #FFF6EE; }
 		.cv-pend-zero { color: #27AE60; }
 		.cv-sup       { color: #2055A0; background: #EBF3FF; }
-		.cv-uom       { color: #8796A8; font-style: italic; text-align: center !important; }
 
 		.dob3-item-dialog .modal-body { padding: 0 !important; max-height: 80vh !important; overflow: auto !important; }
 		.dob3-item-dialog .table-responsive { max-height: 78vh !important; overflow: auto !important; }
@@ -207,7 +214,7 @@ class DispatchOrderBalancePage {
 		.dob3-item-dialog .dob3-tbl thead th { position: sticky !important; top: 0; z-index: 10; }
 		.dob3-item-dialog .dob3-dialog-pad { padding: 16px 18px 18px; }
 
-		.dob3-summary { max-width: 560px; }
+		.dob3-summary { max-width: 560px; transition: opacity .15s; }
 		.dob3-sum-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 		.dob3-sum-tbl th {
 			background: #EEF2FA; color: #3A4A60; font-weight: 700; font-size: 10px;
@@ -236,15 +243,15 @@ class DispatchOrderBalancePage {
 		this.page.body.empty();
 		this.$w        = $(`<div class="dob3-wrap"></div>`).appendTo(this.page.body);
 		this.$fb       = $(`<div class="dob3-fb"></div>`).appendTo(this.$w);
-		this.$sec_main = $(`<div class="dob3-sec">Dispatch Balance</div>`).appendTo(this.$w);
+		this.$sec_main = $(`<div class="dob3-sec">Dispatch Balance — By Quarter</div>`).appendTo(this.$w);
 		this.$main     = $(`<div></div>`).appendTo(this.$w);
 		this.$sec_sum  = $(`<div class="dob3-sec" style="margin-top:26px;"></div>`).appendTo(this.$w);
 		this.$summary  = $(`<div class="dob3-summary"></div>`).appendTo(this.$w);
 	}
 
 	_build_filters() {
-		const fi = (label, flex_override) => {
-			const $d = $(`<div class="dob3-fi"></div>`);
+		const fi = (label, flex_override, extra_cls) => {
+			const $d = $(`<div class="dob3-fi ${extra_cls || ''}"></div>`);
 			if (flex_override) $d.css(flex_override);
 			$(`<label>${label}</label>`).appendTo($d);
 			const $inner = $(`<div></div>`).appendTo($d);
@@ -252,12 +259,13 @@ class DispatchOrderBalancePage {
 			return $inner;
 		};
 
-		this.f_date = frappe.ui.form.make_control({
-			parent: fi('As on Date')[0],
-			df: { fieldname:'dob_date', fieldtype:'Date', onchange: () => this._sched() },
+		// Dispatch data is driven by the Ethanol Supply Year (blank = current / latest year)
+		this.f_supply_year = frappe.ui.form.make_control({
+			parent: fi('Ethanol Supply Year', { maxWidth: '230px' }, 'dob3-fi-sy')[0],
+			df: { fieldname:'dob_sy', fieldtype:'Link', options:'Ethanol Supply Year', only_select:1,
+				  onchange: () => { this.selected_quarter = null; this.active_key = null; this._sched(); } },
 			render_input: true,
 		});
-		this.f_date.set_value(frappe.datetime.get_today());
 
 		this.f_company = frappe.ui.form.make_control({
 			parent: fi('Company')[0],
@@ -292,6 +300,14 @@ class DispatchOrderBalancePage {
 			render_input: true,
 		});
 		this.f_pono.$input.on('input', () => this._sched());
+
+		// "As on date" now only drives the Stock & Dispatch summary
+		this.f_date = frappe.ui.form.make_control({
+			parent: fi('Stock As on Date')[0],
+			df: { fieldname:'dob_date', fieldtype:'Date', onchange: () => this._sched_stock() },
+			render_input: true,
+		});
+		this.f_date.set_value(frappe.datetime.get_today());
 
 		const $mode_wrap = fi('View Mode', { flex:'0 0 auto', minWidth:'auto' });
 		const $mode = $(`<div class="dob3-mode"></div>`).appendTo($mode_wrap);
@@ -340,10 +356,7 @@ class DispatchOrderBalancePage {
 				this._render_main();
 			});
 		for (const q of quarters) {
-			const label = q.supply_year
-				? `${q.quarter} (${q.start_date.slice(0, 4)}–${q.end_date.slice(2, 4)})`
-				: q.quarter;
-			const $p = $(`<button class="dob3-qpill${this.selected_quarter === q.key ? ' dob3-active' : ''}">${_esc(label)}</button>`)
+			const $p = $(`<button class="dob3-qpill${this.selected_quarter === q.key ? ' dob3-active' : ''}">${_esc(q.quarter)}</button>`)
 				.appendTo(this.$qpills).on('click', () => {
 					this.selected_quarter = q.key;
 					this.expanded_quarters.add(q.key);
@@ -360,34 +373,57 @@ class DispatchOrderBalancePage {
 		this.active_key = null;
 		this.$btn_qtr.toggleClass('dob3-active',  mode === 'quarter');
 		this.$btn_item.toggleClass('dob3-active', mode === 'item');
-		this.$sec_main.text(mode === 'quarter' ? 'Dispatch Balance — By Quarter' : 'Dispatch Balance — By Item');
+		const sy = this.data && this.data.supply_year ? ` · ${_esc(this.data.supply_year)}` : '';
+		this.$sec_main.html(
+			(mode === 'quarter' ? 'Dispatch Balance — By Quarter' : 'Dispatch Balance — By Item') +
+			`<span style="font-weight:500;font-size:11px;color:#8796A8;text-transform:none;letter-spacing:0;">${sy}</span>`
+		);
 		this._render_main();
 	}
 
-	_sched() { clearTimeout(this._timer); this._timer = setTimeout(() => this.refresh(), 400); }
+	// ---- filters / scheduling -------------------------------------------------
+	// The key covers everything that changes the dispatch data (NOT the stock date),
+	// so a stray onchange that does not alter the filters never triggers a reload.
+	_dispatch_filters() {
+		return {
+			supply_year: this.f_supply_year.get_value() || '',
+			company:     this.f_company.get_value()     || '',
+			plant:       this.f_plant.get_value()       || '',
+			customer:    this.f_customer.get_value()    || '',
+			item_code:   this.f_item.get_value()        || '',
+			po_no:       this.f_pono.get_value()        || '',
+		};
+	}
+
+	_fkey(f) { return JSON.stringify(f); }
+
+	_get_filters() {
+		return Object.assign(this._dispatch_filters(), {
+			date: this.f_date.get_value() || frappe.datetime.get_today(),
+		});
+	}
+
+	_sched() {
+		clearTimeout(this._timer);
+		this._timer = setTimeout(() => {
+			if (this._fkey(this._dispatch_filters()) !== this._last_key) this.refresh();
+		}, 400);
+	}
+
+	_sched_stock() {
+		clearTimeout(this._stimer);
+		this._stimer = setTimeout(() => this.refresh_stock(), 300);
+	}
 
 	_clear() {
 		this.f_date.set_value(frappe.datetime.get_today());
-		[this.f_company, this.f_plant, this.f_customer, this.f_item, this.f_pono]
+		[this.f_supply_year, this.f_company, this.f_plant, this.f_customer, this.f_item, this.f_pono]
 			.forEach(f => f.set_value(''));
 		this.show_zero = true;
 		this.$fb.find('input[type=checkbox]').prop('checked', true);
 		this.selected_quarter = null;
-		this.$qpills.find('.dob3-qpill').removeClass('dob3-active');
-		this.$qpills.find('.dob3-qpill-all').addClass('dob3-active');
 		clearTimeout(this._timer);
 		this.refresh();
-	}
-
-	_get_filters() {
-		return {
-			date:      this.f_date.get_value()     || frappe.datetime.get_today(),
-			company:   this.f_company.get_value()  || '',
-			plant:     this.f_plant.get_value()    || '',
-			customer:  this.f_customer.get_value() || '',
-			item_code: this.f_item.get_value()     || '',
-			po_no:     this.f_pono.get_value()     || '',
-		};
 	}
 
 	_build_menu() {
@@ -395,25 +431,39 @@ class DispatchOrderBalancePage {
 		this.page.add_menu_item('Export PDF',   () => this._export_pdf());
 	}
 
+	// ---- data loading ---------------------------------------------------------
 	refresh() {
+		clearTimeout(this._timer);
 		this._show_skeleton();
 		const req = ++this._req;
+		++this._sreq;                       // drop any in-flight stock-only request
+		const f = this._get_filters();
+		this._last_key = this._fkey(this._dispatch_filters());
+
 		frappe.call({
-			method: 'informatics_custom_apps.ripl_customized_apps.page.dispatch_order_balan.dispatch_order_balan.get_page_data',
-			args:   { filters: this._get_filters() },
+			method: `${DOB_API}.get_page_data`,
+			args:   { filters: f },
 			callback: (r) => {
 				if (req !== this._req) return;
 				this.data = r.message || {};
 				this.active_key = null;
+				this._index_rows();
+
+				// blank supply year -> server picked the current one; show it and
+				// remember it so this does not trigger another reload
+				if (this.data.supply_year && !f.supply_year) {
+					this._last_key = this._fkey(Object.assign({}, this._dispatch_filters(), {
+						supply_year: this.data.supply_year,
+					}));
+					this.f_supply_year.set_value(this.data.supply_year);
+				}
 
 				const quarters = this.data.quarters || [];
-				this.expanded_quarters = quarters.length
-					? new Set([quarters[quarters.length - 1].key])
-					: new Set();
+				this.expanded_quarters = new Set(this._default_expanded(quarters));
 
-				this._build_quarter_pills(this.data.quarters);
+				this._build_quarter_pills(quarters);
 				this._set_mode(this.view_mode);
-				this._render_summary(this.data.today_summary, this.data.as_on);
+				this._render_summary(this.data.stock_summary);
 			},
 			error: () => {
 				if (req !== this._req) return;
@@ -422,12 +472,46 @@ class DispatchOrderBalancePage {
 		});
 	}
 
+	// Only the stock date changed: reload just the Stock & Dispatch summary
+	refresh_stock() {
+		if (!this.data) return;
+		const codes = (this.data.items || []).filter(i => !i.disabled).map(i => i.item_code);
+		const req = ++this._sreq;
+		this.$summary.css('opacity', .5);
+		frappe.call({
+			method: `${DOB_API}.get_stock_summary`,
+			args:   { filters: this._get_filters(), item_codes: codes },
+			callback: (r) => {
+				if (req !== this._sreq) return;
+				this.$summary.css('opacity', 1);
+				this.data.stock_summary = r.message || { as_on: this.f_date.get_value(), rows: [] };
+				this._render_summary(this.data.stock_summary);
+			},
+			error: () => { if (req === this._sreq) this.$summary.css('opacity', 1); },
+		});
+	}
+
+	_index_rows() {
+		this.by_q = _group(this.data.rows || [], r => r.quarter_key);
+	}
+
+	// open the quarter containing today, else the latest quarter that has rows
+	_default_expanded(quarters) {
+		if (!quarters.length) return [];
+		const today = frappe.datetime.get_today();
+		const cur = quarters.find(q => q.start_date && q.start_date <= today && today <= q.end_date);
+		if (cur) return [cur.key];
+		const with_rows = quarters.filter(q => (this.by_q[q.key] || []).length);
+		return [(with_rows.length ? with_rows : quarters).slice(-1)[0].key];
+	}
+
 	_show_skeleton() {
 		const sk = () => `<div class="dob3-skel" style="width:${55+(Math.random()*38|0)}%"></div>`;
 		this.$main.html(`<div>${sk()}${sk()}${sk()}</div>`);
 		this.$summary.empty(); this.$sec_sum.text('');
 	}
 
+	// ---- rendering ------------------------------------------------------------
 	_th(first_label, with_alloc) {
 		return `<tr>
 			<th class="dob3-rowlabel" style="text-align:left;background:#e8eef4 !important;border-right:3px solid #8fa8bb !important;">${first_label}</th>
@@ -438,7 +522,6 @@ class DispatchOrderBalancePage {
 		</tr>`;
 	}
 
-	// `keys` = list of quarter keys ("<supply year>|<quarter>")
 	_alloc_for(item_code, keys) {
 		const a = (this.data.allocations || {})[item_code];
 		if (!a) return null;
@@ -447,16 +530,16 @@ class DispatchOrderBalancePage {
 
 	_render_main() {
 		if (!this.data || !this.data.rows) return;
-		const all_rows = this.data.rows;
-		if (!all_rows.length) {
-			this.$main.html(`<div class="dob3-empty"><i class="fa fa-inbox"></i>No dispatch orders found.</div>`);
+		if (!(this.data.quarters || []).length) {
+			this.$main.html(`<div class="dob3-empty"><i class="fa fa-inbox"></i>No quarters configured for the selected Ethanol Supply Year.</div>`);
 			return;
 		}
-		if (this.view_mode === 'quarter') {
-			this._render_quarter_mode(all_rows);
-		} else {
-			this._render_item_mode(all_rows);
+		if (!this.data.rows.length) {
+			this.$main.html(`<div class="dob3-empty"><i class="fa fa-inbox"></i>No dispatch orders found for this supply year.</div>`);
+			return;
 		}
+		if (this.view_mode === 'quarter') this._render_quarter_mode();
+		else this._render_item_mode();
 	}
 
 	_visible_quarters() {
@@ -466,57 +549,52 @@ class DispatchOrderBalancePage {
 			: quarters;
 	}
 
-	_render_quarter_mode(all_rows) {
-		const quarters = this._visible_quarters();
+	// rows after the quarter pill filter (used by item mode and exports)
+	_scoped_rows() {
+		const rows = this.data.rows || [];
+		return this.selected_quarter ? (this.by_q[this.selected_quarter] || []) : rows;
+	}
+
+	_render_quarter_mode() {
 		const $wrap = $(`<div></div>`);
-
-		if (!quarters.length) {
-			$wrap.html(`<div class="dob3-empty"><i class="fa fa-inbox"></i>No quarters found.</div>`);
-			this.$main.empty().append($wrap);
-			return;
-		}
-
-		for (const q of quarters) {
-			// tagged Fiscal Year + Quarter wins; otherwise resolved by PO date on the server
-			const q_rows = all_rows.filter(r => r.quarter_key === q.key);
-			if (!q_rows.length && !this.show_zero) continue;
+		for (const q of this._visible_quarters()) {
+			const q_rows = this.by_q[q.key] || [];
+			if (!this.show_zero && _agg(q_rows).pending <= 0) continue;
 			this._render_quarter_block($wrap, q, q_rows);
 		}
-
+		if (!$wrap.children().length) {
+			$wrap.html(`<div class="dob3-empty"><i class="fa fa-inbox"></i>No pending balance.</div>`);
+		}
 		this.$main.empty().append($wrap);
 	}
 
 	_render_quarter_block($wrap, q, q_rows) {
 		const agg = _agg(q_rows);
 		const expanded = this.expanded_quarters.has(q.key);
-
 		const $block = $(`<div class="dob3-qblock"></div>`).appendTo($wrap);
+		const dates = q.start_date ? `${q.start_date} → ${q.end_date}` : '';
 
 		const $hdr = $(`<div class="dob3-qhdr${expanded ? ' dob3-qhdr-open' : ''}">
 			<span class="dob3-qchev">›</span>
 			<i class="fa fa-calendar" style="opacity:.7;"></i>
 			<span>${_esc(q.quarter)}${q.supply_year ? ` <span style="font-weight:500;opacity:.7;">· ${_esc(q.supply_year)}</span>` : ''}</span>
-			<span style="font-size:11px;opacity:.7;">${q.start_date} → ${q.effective_end}</span>
+			<span style="font-size:11px;opacity:.7;">${dates}</span>
 			<div class="dob3-qhdr-right">
 				<span class="dob3-badge dob3-badge-hint">Ordered: ${_n(agg.order)}</span>
 				<span class="dob3-badge dob3-badge-sort">Supplied: ${_n(agg.supplied)}</span>
-				<span class="dob3-badge dob3-badge-pend" style="background:#fff0f0;color:#a02020;border:1px solid #f0b4b4;">Pending: ${_n(agg.pending)}</span>
+				<span class="dob3-badge" style="background:#fff0f0;color:#a02020;border:1px solid #f0b4b4;">Pending: ${_n(agg.pending)}</span>
 			</div>
 		</div>`).appendTo($block);
 
 		$hdr.on('click', () => {
-			if (this.expanded_quarters.has(q.key)) {
-				this.expanded_quarters.delete(q.key);
-			} else {
-				this.expanded_quarters.add(q.key);
-			}
+			if (this.expanded_quarters.has(q.key)) this.expanded_quarters.delete(q.key);
+			else this.expanded_quarters.add(q.key);
 			this._render_main();
 		});
 
 		if (!expanded) return;
 
-		const item_map = _group(q_rows, r => r.item_code);
-		const item_entries = Object.entries(item_map).map(([ic, i_rows]) => ({
+		const item_entries = Object.entries(_group(q_rows, r => r.item_code)).map(([ic, i_rows]) => ({
 			key: ic, label: i_rows[0].item_name || ic, rows: i_rows, agg: _agg(i_rows),
 		}));
 		const present = new Set(item_entries.map(e => e.key));
@@ -536,18 +614,16 @@ class DispatchOrderBalancePage {
 		const $tbl_wrap = $(`<div class="dob3-table-wrap" style="border-radius:0;border:none;border-top:2px solid #aab8c3;"></div>`).appendTo($block);
 		const $tbody = $(`<table class="dob3-sumtbl"><thead>${this._th('Item', true)}</thead><tbody></tbody></table>`).appendTo($tbl_wrap).find('tbody');
 
-		const q_key = q.key;
 		let alloc_total = 0, has_alloc = false;
 		visible_items.forEach(e => {
-			const a   = e.agg;
-			const epc = _pend_cls(a.pending);
-			const composite_key = q_key + '|||' + e.key;
+			const a = e.agg;
+			const composite_key = q.key + '|||' + e.key;
 			const alloc = this._alloc_for(e.key, [q.key]);
 			alloc_total += alloc || 0;
 			has_alloc = has_alloc || alloc != null;
 			const is_active = this.active_key === composite_key;
 
-			const $row = $(`<tr class="dob3-itemrow${is_active ? ' dob3-itemrow-active' : ''}" data-ckey="${_esc(composite_key)}">
+			const $row = $(`<tr class="dob3-itemrow${is_active ? ' dob3-itemrow-active' : ''}">
 				<td class="dob3-rowlabel">
 					${_esc(e.label)}
 					<div class="dob3-sub">${_esc(e.key)}</div>
@@ -556,12 +632,12 @@ class DispatchOrderBalancePage {
 				<td class="dob3-col-alloc">${_kl(alloc)}</td>
 				<td class="dob3-col-ord">${_n(a.order)}</td>
 				<td class="dob3-col-supt">${_n(a.supplied)}</td>
-				<td class="dob3-col-pend ${epc}">${_n(a.pending)}</td>
+				<td class="dob3-col-pend ${_pend_cls(a.pending)}">${_n(a.pending)}</td>
 			</tr>`).appendTo($tbody);
 
 			if (is_active) {
 				const $panel_row = $(`<tr><td colspan="5" style="padding:0;border-top:none;"></td></tr>`).appendTo($tbody);
-				this._render_customer_panel($panel_row.find('td'), e.rows, q_key, e.label);
+				this._render_customer_panel($panel_row.find('td'), e.rows, e.label);
 			}
 
 			$row.on('click', () => {
@@ -570,7 +646,7 @@ class DispatchOrderBalancePage {
 			});
 		});
 
-		const ta = _agg(visible_items.map(e => e.rows).flat());
+		const ta = _agg(visible_items.flatMap(e => e.rows));
 		$(`<tr class="dob3-totalrow">
 			<td class="dob3-rowlabel">Total</td>
 			<td class="dob3-col-alloc">${has_alloc ? _n(alloc_total) : '—'}</td>
@@ -580,9 +656,8 @@ class DispatchOrderBalancePage {
 		</tr>`).appendTo($tbody);
 	}
 
-	_render_customer_panel($container, item_rows, q_label, item_label) {
-		const cust_map = _group(item_rows, r => r.customer_name);
-		const cust_entries = Object.entries(cust_map).map(([cust, c_rows]) => ({
+	_render_customer_panel($container, item_rows, item_label) {
+		const cust_entries = Object.entries(_group(item_rows, r => r.customer_name)).map(([cust, c_rows]) => ({
 			key: cust, label: cust, rows: c_rows, agg: _agg(c_rows),
 		}));
 		const visible = this.show_zero ? cust_entries : cust_entries.filter(e => e.agg.pending > 0);
@@ -607,19 +682,18 @@ class DispatchOrderBalancePage {
 			.appendTo($tbl_wrap).find('tbody');
 
 		visible.forEach(e => {
-			const a  = e.agg;
-			const pc = _pend_cls(a.pending);
+			const a = e.agg;
 			$(`<tr class="dob3-custrow">
 				<td class="dob3-rowlabel">${_esc(e.label)}<span class="dob3-chev">›</span></td>
 				<td class="dob3-col-ord">${_n(a.order)}</td>
 				<td class="dob3-col-supt">${_n(a.supplied)}</td>
-				<td class="dob3-col-pend ${pc}">${_n(a.pending)}</td>
+				<td class="dob3-col-pend ${_pend_cls(a.pending)}">${_n(a.pending)}</td>
 			</tr>`).appendTo($tbody).on('click', () => {
 				this._open_customer_po_dialog(item_label, e.label, e.rows);
 			});
 		});
 
-		const ta = _agg(visible.map(e => e.rows).flat());
+		const ta = _agg(visible.flatMap(e => e.rows));
 		$(`<tr class="dob3-totalrow">
 			<td class="dob3-rowlabel">Total</td>
 			<td class="dob3-col-ord">${_n(ta.order)}</td>
@@ -628,12 +702,8 @@ class DispatchOrderBalancePage {
 		</tr>`).appendTo($tbody);
 	}
 
-	_render_item_mode(all_rows) {
-		const filter_rows = this.selected_quarter
-			? all_rows.filter(r => r.quarter_key === this.selected_quarter)
-			: all_rows;
-
-		const item_entries = Object.entries(_group(filter_rows, r => r.item_code)).map(([ic, i_rows]) => ({
+	_render_item_mode() {
+		const item_entries = Object.entries(_group(this._scoped_rows(), r => r.item_code)).map(([ic, i_rows]) => ({
 			key: ic, label: i_rows[0].item_name || ic, sub: ic, rows: i_rows, agg: _agg(i_rows),
 		}));
 		const visible = this.show_zero ? item_entries : item_entries.filter(e => e.agg.pending > 0);
@@ -652,7 +722,7 @@ class DispatchOrderBalancePage {
 	}
 
 	_render_item_summary_table($wrap, entries) {
-		let totals = { order:0, supplied:0, pending:0 };
+		const totals = { order:0, supplied:0, pending:0 };
 		let alloc_total = 0, has_alloc = false;
 		const q_keys = this._visible_quarters().map(q => q.key);
 		let body = '';
@@ -665,7 +735,6 @@ class DispatchOrderBalancePage {
 			const alloc = this._alloc_for(e.key, q_keys);
 			alloc_total += alloc || 0;
 			has_alloc = has_alloc || alloc != null;
-			const pc        = _pend_cls(a.pending);
 			const is_active = this.active_key === e.key;
 			body += `<tr class="dob3-sumrow${is_active ? ' dob3-sumrow-active' : ''}" data-key="${_esc(e.key)}">
 				<td class="dob3-rowlabel">
@@ -676,7 +745,7 @@ class DispatchOrderBalancePage {
 				<td class="dob3-col-alloc">${_kl(alloc)}</td>
 				<td class="dob3-col-ord">${_n(a.order)}</td>
 				<td class="dob3-col-supt">${_n(a.supplied)}</td>
-				<td class="dob3-col-pend ${pc}">${_n(a.pending)}</td>
+				<td class="dob3-col-pend ${_pend_cls(a.pending)}">${_n(a.pending)}</td>
 			</tr>`;
 		});
 
@@ -704,8 +773,8 @@ class DispatchOrderBalancePage {
 			</div>`).appendTo($wrap);
 
 		$card.find('tr.dob3-sumrow').on('click', ev => {
-			const key = $(ev.currentTarget).data('key');
-			this.active_key = (this.active_key === key) ? null : String(key);
+			const key = String($(ev.currentTarget).data('key'));
+			this.active_key = (this.active_key === key) ? null : key;
 			this._render_main();
 		});
 	}
@@ -727,12 +796,12 @@ class DispatchOrderBalancePage {
 
 		let body = '';
 		visible.forEach(e => {
-			const a = e.agg, pc = _pend_cls(a.pending);
+			const a = e.agg;
 			body += `<tr class="dob3-subrow" data-key="${_esc(e.key)}">
 				<td class="dob3-rowlabel">${_esc(e.label)}<span class="dob3-chev">›</span></td>
 				<td class="dob3-col-ord">${_n(a.order)}</td>
 				<td class="dob3-col-supt">${_n(a.supplied)}</td>
-				<td class="dob3-col-pend ${pc}">${_n(a.pending)}</td>
+				<td class="dob3-col-pend ${_pend_cls(a.pending)}">${_n(a.pending)}</td>
 			</tr>`;
 		});
 
@@ -749,8 +818,8 @@ class DispatchOrderBalancePage {
 			</div>`);
 
 		$card.find('tr.dob3-subrow').on('click', ev => {
-			const key = $(ev.currentTarget).data('key');
-			const sub = visible.find(e => String(e.key) === String(key));
+			const key = String($(ev.currentTarget).data('key'));
+			const sub = visible.find(e => String(e.key) === key);
 			if (sub) this._open_customer_po_dialog(active_entry.label, sub.label, sub.rows);
 		});
 	}
@@ -769,8 +838,7 @@ class DispatchOrderBalancePage {
 	}
 
 	_po_table(rows) {
-		const po_map = _group(rows, r => r.po_no || '—');
-		const po_entries = Object.entries(po_map).map(([po_no, po_rows]) => ({
+		const po_entries = Object.entries(_group(rows, r => r.po_no || '—')).map(([po_no, po_rows]) => ({
 			po_no, rows: po_rows, agg: _agg(po_rows),
 			po_date: po_rows[0].po_date,
 			plant:   po_rows[0].plant,
@@ -791,7 +859,7 @@ class DispatchOrderBalancePage {
 			const a = pe.agg;
 			const pc = _pend_cls(a.pending).replace('dob3-val-pend-', 'cv-pend-');
 			const do_links = pe.rows.map(r =>
-				`<a href="/app/dispatch-order/${_esc(r.dispatch_order)}" target="_blank">${_esc(r.dispatch_order)}</a>`
+				`<a href="/app/dispatch-order/${encodeURIComponent(r.dispatch_order)}" target="_blank">${_esc(r.dispatch_order)}</a>`
 			).join(', ');
 			h += `<tr>
 				<td class="tl"><strong>${_esc(pe.po_no)}</strong></td>
@@ -816,81 +884,18 @@ class DispatchOrderBalancePage {
 		return h + `</tbody></table></div>`;
 	}
 
-	_open_order_dialog(title, rows) {
-		const dialog = new frappe.ui.Dialog({
-			title: `${title} — Order Wise Detail`,
-			size:  'extra-large',
-			fields: [{ fieldtype:'HTML', fieldname:'dob3_order_html' }],
-		});
-		dialog.$wrapper.addClass('dob3-item-dialog');
-		dialog.fields_dict.dob3_order_html.$wrapper.html(
-			`<div class="dob3-dialog-pad">${this._orders_table(rows)}</div>`
-		);
-		dialog.show();
-	}
+	_render_summary(summary) {
+		const data  = (summary && summary.rows) || [];
+		const as_on = (summary && summary.as_on) || this.f_date.get_value();
+		this.$sec_sum.html(`Stock &amp; Dispatch
+			<span style="font-weight:500;font-size:11px;color:#8796A8;text-transform:none;letter-spacing:0;">
+				— ${frappe.datetime.str_to_user(as_on)}
+			</span>`);
 
-	_orders_table(rows) {
-		const sorted = [...rows].sort((a, b) => {
-			if (a.customer_name !== b.customer_name) return (a.customer_name||'').localeCompare(b.customer_name||'');
-			return (b.po_date||'').localeCompare(a.po_date||'');
-		});
-
-		let h = `<div class="table-responsive"><table class="dob3-tbl">
-		<thead><tr>
-			<th class="tl">Customer</th>
-			<th class="tl">Dispatch Order</th>
-			<th class="tl">P.O. No</th>
-			<th class="tl">P.O. Date</th>
-			<th class="tl">Fiscal Year</th>
-			<th class="tl">Quarter</th>
-			<th>Order Qty</th>
-			<th>Supplied Qty</th>
-			<th>Pending Qty</th>
-			<th class="tl">Plant</th>
-			<th>UOM</th>
-		</tr></thead><tbody>`;
-
-		for (const r of sorted) {
-			const p = r.pending_qty;
-			const pc = p > 0 ? 'cv-pend-pos' : p < 0 ? 'cv-pend-neg' : 'cv-pend-zero';
-			h += `<tr>
-				<td class="tl">${_esc(r.customer_name)}</td>
-				<td class="tl"><a href="/app/dispatch-order/${_esc(r.dispatch_order)}" target="_blank">${_esc(r.dispatch_order)}</a></td>
-				<td class="tl">${_esc(r.po_no)}</td>
-				<td class="tl">${r.po_date ? frappe.datetime.str_to_user(r.po_date) : ''}</td>
-				<td class="tl">${_esc(r.fiscal_year)}</td>
-				<td class="tl">${_esc(_qlabel(r.quarter_key))}</td>
-				<td>${_n(r.order_qty)}</td>
-				<td class="cv-sup">${_n(r.supplied_qty)}</td>
-				<td class="${pc}">${_n(p)}</td>
-				<td class="tl">${_esc(r.plant)}</td>
-				<td class="cv-uom">${_esc(r.uom)}</td>
-			</tr>`;
-		}
-
-		const ta = _agg(rows);
-		const tc = _pend_cls(ta.pending).replace('dob3-val-pend-', 'cv-pend-');
-		h += `<tr class="dob3-total">
-			<td colspan="6" class="tl"><strong>Total</strong></td>
-			<td>${_n(ta.order)}</td>
-			<td class="cv-sup">${_n(ta.supplied)}</td>
-			<td class="${tc}">${_n(ta.pending)}</td>
-			<td></td><td></td>
-		</tr>`;
-		return h + `</tbody></table></div>`;
-	}
-
-	_render_summary(data, as_on) {
-		if (!data || !data.length) {
-			this.$sec_sum.text("Stock & Dispatch");
+		if (!data.length) {
 			this.$summary.html(`<div class="dob3-empty" style="padding:16px;">No data.</div>`);
 			return;
 		}
-		const dl = (data[0] && data[0].as_on) || as_on;
-		this.$sec_sum.html(`Stock &amp; Dispatch
-			<span style="font-weight:500;font-size:11px;color:#8796A8;text-transform:none;letter-spacing:0;">
-				— ${frappe.datetime.str_to_user(dl)}
-			</span>`);
 
 		const rows_html = data.map(d => {
 			const is_t = d.item_code === 'TOTAL';
@@ -916,6 +921,17 @@ class DispatchOrderBalancePage {
 			</div>`);
 	}
 
+	// ---- exports --------------------------------------------------------------
+	_export_title() {
+		const sy = (this.data && this.data.supply_year) || '';
+		const q  = this.selected_quarter ? ` / ${_qlabel(this.selected_quarter)}` : '';
+		return `Dispatch Order Balance — Supply Year: ${sy}${q}`;
+	}
+
+	_export_rows() {
+		return this._scoped_rows().filter(r => this.show_zero || r.pending_qty > 0);
+	}
+
 	async _export_excel() {
 		if (!this.data) { frappe.msgprint('Load data first.'); return; }
 		frappe.show_alert({ message:'Preparing Excel…', indicator:'blue' });
@@ -924,7 +940,7 @@ class DispatchOrderBalancePage {
 
 		const wb = new window.ExcelJS.Workbook();
 		const ws = wb.addWorksheet('Dispatch Balance');
-		const { rows, as_on } = this.data;
+		const rows = this._export_rows();
 		const THIN = { style:'thin', color:{ argb:'FFC8D4E4' } };
 		const B  = { top:THIN, left:THIN, bottom:THIN, right:THIN };
 		const Hf = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFEEF2FA' } };
@@ -936,7 +952,7 @@ class DispatchOrderBalancePage {
 			'Order Qty','Supplied Qty','Pending Qty','UOM'];
 
 		let r = 1;
-		ws.getRow(r).getCell(1).value = `Dispatch Order Balance — As on: ${as_on}`;
+		ws.getRow(r).getCell(1).value = this._export_title();
 		ws.getRow(r).getCell(1).font  = { bold:true, size:13 };
 		ws.mergeCells(r, 1, r, hdrs.length);
 		r += 2;
@@ -949,7 +965,6 @@ class DispatchOrderBalancePage {
 		r += 1;
 
 		for (const row of rows) {
-			if (!this.show_zero && row.pending_qty <= 0) continue;
 			const xr = ws.getRow(r); let c = 1;
 			xr.getCell(c++).value = row.item_name;
 			xr.getCell(c++).value = row.item_code;
@@ -975,8 +990,9 @@ class DispatchOrderBalancePage {
 
 		ws.columns.forEach((col, i) => { col.width = i < 9 ? 18 : 13; });
 		const buf = await wb.xlsx.writeBuffer();
+		const sy = String(this.data.supply_year || 'all').replace(/[^\w-]+/g, '_');
 		_download_blob(buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-			`dispatch-order-balance-${as_on}.xlsx`);
+			`dispatch-order-balance-${sy}.xlsx`);
 		frappe.show_alert({ message:'Excel downloaded!', indicator:'green' });
 	}
 
@@ -990,35 +1006,30 @@ class DispatchOrderBalancePage {
 
 		const { jsPDF } = window.jspdf;
 		const doc = new jsPDF({ orientation:'landscape', unit:'pt', format:'a4' });
-		const { rows, as_on } = this.data;
+		const rows = this._export_rows();
 		const PW = doc.internal.pageSize.getWidth();
 		const PH = doc.internal.pageSize.getHeight();
 		const M = 26, FH = 22;
 		let curY = M;
 
 		doc.setFont('helvetica','bold'); doc.setFontSize(13); doc.setTextColor(15,27,60);
-		doc.text(`Dispatch Order Balance — As on: ${as_on}`, M, curY+10); curY += 22;
+		doc.text(this._export_title(), M, curY+10); curY += 22;
 
-		const heads = ['Customer','Dispatch Order','P.O. No','P.O. Date','Order Qty','Supplied Qty','Pending Qty','UOM'];
+		const heads = ['Customer','Dispatch Order','Quarter','P.O. No','P.O. Date','Order Qty','Supplied Qty','Pending Qty','UOM'];
 
 		for (const [ic, i_rows] of Object.entries(_group(rows, r => r.item_code))) {
-			const ia = _agg(i_rows);
-			if (!this.show_zero && ia.pending <= 0) continue;
 			if (curY + 40 > PH - FH) { doc.addPage(); curY = M; }
 
 			doc.setFillColor(15,39,80); doc.rect(M, curY, PW-M*2, 15,'F');
 			doc.setFont('helvetica','bold'); doc.setFontSize(9); doc.setTextColor(220,235,255);
 			doc.text(`${i_rows[0].item_name}  (${ic})`, M+6, curY+10); curY += 18;
 
-			const body = i_rows
-				.filter(r => this.show_zero || r.pending_qty > 0)
-				.map(r => [r.customer_name, r.dispatch_order, r.po_no,
-					r.po_date ? frappe.datetime.str_to_user(r.po_date) : '',
-					_n(r.order_qty), _n(r.supplied_qty), _n(r.pending_qty), r.uom]);
-			if (!body.length) continue;
+			const body = i_rows.map(r => [r.customer_name, r.dispatch_order, _qlabel(r.quarter_key), r.po_no,
+				r.po_date ? frappe.datetime.str_to_user(r.po_date) : '',
+				_n(r.order_qty), _n(r.supplied_qty), _n(r.pending_qty), r.uom]);
 
-			const ta = _agg(i_rows.filter(r => this.show_zero || r.pending_qty > 0));
-			body.push(['Total','','','' , _n(ta.order), _n(ta.supplied), _n(ta.pending), '']);
+			const ta = _agg(i_rows);
+			body.push(['Total','','','','', _n(ta.order), _n(ta.supplied), _n(ta.pending), '']);
 
 			doc.autoTable({
 				head:[heads], body, startY:curY,
@@ -1029,8 +1040,9 @@ class DispatchOrderBalancePage {
 					const ri=d.row.index, ci=d.column.index, is_t=ri===body.length-1;
 					if (d.section==='body') {
 						if (is_t) { d.cell.styles.fontStyle='bold'; d.cell.styles.fillColor=[238,242,250]; }
-						if (ci===5) { d.cell.styles.halign='right'; d.cell.styles.fillColor=[235,245,255]; }
-						if (ci===6) {
+						if (ci===5) d.cell.styles.halign='right';
+						if (ci===6) { d.cell.styles.halign='right'; d.cell.styles.fillColor=[235,245,255]; }
+						if (ci===7) {
 							const v = parseFloat(d.cell.raw) || 0;
 							d.cell.styles.halign='right';
 							d.cell.styles.textColor = v>0?[192,57,43]:v<0?[200,90,0]:[30,132,73];
@@ -1051,7 +1063,8 @@ class DispatchOrderBalancePage {
 			doc.setFont('helvetica','normal'); doc.setFontSize(7); doc.setTextColor(130,140,155);
 			doc.text(`Page ${p} of ${tp}`, PW-M, PH-FH+14, {align:'right'});
 		}
-		doc.save(`dispatch-order-balance-${as_on}.pdf`);
+		const sy = String(this.data.supply_year || 'all').replace(/[^\w-]+/g, '_');
+		doc.save(`dispatch-order-balance-${sy}.pdf`);
 		frappe.show_alert({ message:'PDF downloaded!', indicator:'green' });
 	}
 }
@@ -1079,8 +1092,8 @@ function _pend_cls(v) {
 	return v > 0 ? 'dob3-val-pend-pos' : v < 0 ? 'dob3-val-pend-neg' : 'dob3-val-pend-zero';
 }
 
-// "<supply year>|<quarter>" -> "<quarter>"
-function _qlabel(key) { return key ? String(key).split('|').pop() : ''; }
+// quarter key is the quarter name inside the selected supply year
+function _qlabel(key) { return key === DOB_UNASSIGNED ? 'Unassigned' : (key || ''); }
 
 function _n(v) { const n = parseFloat(v); return isNaN(n) ? '' : n.toFixed(3); }
 
