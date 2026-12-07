@@ -255,18 +255,19 @@ class ZZMaintenance(Document):
 				weighment.append("delivery_notes", {"delivery_note": row.delivery_note})
 				seen_notes.add(row.delivery_note)
 
-		net_weight = flt(self.net_weight)
-		self._set_if_field_exists(weighment, "total_weight", net_weight)
-		self._set_if_field_exists(
-			weighment,
+		weight_fields = (
+			"total_weight",
 			"minimum_permissible_weight",
-			net_weight,
-		)
-		self._set_if_field_exists(
-			weighment,
 			"maximum_permissible_weight",
-			net_weight,
 		)
+		if self.entry_type == "Inward":
+			for fieldname in weight_fields:
+				if weighment.meta.has_field(fieldname):
+					weighment.set(fieldname, None)
+		else:
+			net_weight = flt(self.net_weight)
+			for fieldname in weight_fields:
+				self._set_if_field_exists(weighment, fieldname, net_weight)
 
 	def _creation_dt(self):
 		return safe_parse_datetime(f"{getdate(self.date)} {get_time(self.time)}")
@@ -405,6 +406,9 @@ class ZZMaintenance(Document):
 			if po_item:
 				out[po_item] = out.get(po_item, 0) + flt(r.get("accepted_quantity"))
 		return out
+
+	def _linked_po_names(self):
+		return {row.purchase_orders for row in (self.purchase_orders or []) if row.purchase_orders}
 
 	def _old_gate_entry_qty_map(self):
 		"""Accepted qty per PO item as currently saved on the Gate Entry (BEFORE update)."""
@@ -591,6 +595,7 @@ class ZZMaintenance(Document):
 		can never double, whatever else touched the Rake Bill earlier in the request.
 		Run as the very LAST data step of the transaction.
 		"""
+		po_names = set(po_names or []) | self._linked_po_names()
 		for po_name in po_names:
 			rb = self._rake_bill(po_name)
 			if not rb:
@@ -627,7 +632,7 @@ class ZZMaintenance(Document):
 
 		update_po_items=True  -> also write Purchase Order Item.gate_entry_received_qty
 		                         (needed on UPDATE; on CREATE the Gate Entry hook already does it)
-		Always refreshes PO percentage, Rake Bill received/short/debit qty and factory qty.
+		Always refreshes factory qty for linked POs, even when accepted quantities did not change.
 		"""
 		qty_by_po = {}
 		for po_item, delta in deltas.items():
@@ -655,6 +660,9 @@ class ZZMaintenance(Document):
 				self._set_rake_bill_received(rb, total)
 			self._recalc_rake_bill_factory_qty(po_name)
 
+		for po_name in self._linked_po_names() - set(qty_by_po):
+			self._recalc_rake_bill_factory_qty(po_name)
+
 	# ============ END PO / RAKE BILL SYNC ============
 
 
@@ -679,7 +687,7 @@ class ZZMaintenance(Document):
 
 	def _inward_update_refs(self):
 		"""Every document an Inward update can touch: Gate Entry, Weighment, its POs, Rake Bills."""
-		pos = {r.purchase_orders for r in (self.purchase_orders or []) if r.purchase_orders}
+		pos = self._linked_po_names()
 		for row in frappe.get_all("Purchase Details",
 				filters={"parent": self.gate_entry, "parenttype": "Gate Entry"},
 				fields=["purchase_order"]):
