@@ -439,6 +439,7 @@ class DispatchOrderBalancePage {
 		++this._sreq;                       // drop any in-flight stock-only request
 		const f = this._get_filters();
 		this._last_key = this._fkey(this._dispatch_filters());
+		this._loaded  = f;
 
 		frappe.call({
 			method: `${DOB_API}.get_page_data`,
@@ -446,6 +447,7 @@ class DispatchOrderBalancePage {
 			callback: (r) => {
 				if (req !== this._req) return;
 				this.data = r.message || {};
+					this._loaded = Object.assign({}, f, { supply_year: f.supply_year || this.data.supply_year || '' });
 				this.active_key = null;
 				this._index_rows();
 
@@ -594,17 +596,7 @@ class DispatchOrderBalancePage {
 
 		if (!expanded) return;
 
-		const item_entries = Object.entries(_group(q_rows, r => r.item_code)).map(([ic, i_rows]) => ({
-			key: ic, label: i_rows[0].item_name || ic, rows: i_rows, agg: _agg(i_rows),
-		}));
-		const present = new Set(item_entries.map(e => e.key));
-		(this.data.items || []).forEach(it => {
-			if (present.has(it.item_code)) return;
-			if (this._alloc_for(it.item_code, [q.key])) {
-				item_entries.push({ key: it.item_code, label: it.item_name || it.item_code, rows: [], agg: _agg([]) });
-			}
-		});
-		const visible_items = this.show_zero ? item_entries : item_entries.filter(e => e.agg.pending > 0);
+		const visible_items = this._items_for_quarter(q, q_rows);
 
 		if (!visible_items.length) {
 			$(`<div class="dob3-empty" style="padding:18px;"><i class="fa fa-inbox"></i>No items.</div>`).appendTo($block);
@@ -654,6 +646,21 @@ class DispatchOrderBalancePage {
 			<td class="dob3-col-supt">${_n(ta.supplied)}</td>
 			<td class="dob3-col-pend ${_pend_cls(ta.pending)}">${_n(ta.pending)}</td>
 		</tr>`).appendTo($tbody);
+	}
+
+	// items shown inside one quarter block (also used by the exports)
+	_items_for_quarter(q, q_rows) {
+		const item_entries = Object.entries(_group(q_rows, r => r.item_code)).map(([ic, i_rows]) => ({
+			key: ic, label: i_rows[0].item_name || ic, rows: i_rows, agg: _agg(i_rows),
+		}));
+		const present = new Set(item_entries.map(e => e.key));
+		(this.data.items || []).forEach(it => {
+			if (present.has(it.item_code)) return;
+			if (this._alloc_for(it.item_code, [q.key])) {
+				item_entries.push({ key: it.item_code, label: it.item_name || it.item_code, rows: [], agg: _agg([]) });
+			}
+		});
+		return this.show_zero ? item_entries : item_entries.filter(e => e.agg.pending > 0);
 	}
 
 	_render_customer_panel($container, item_rows, item_label) {
@@ -922,6 +929,8 @@ class DispatchOrderBalancePage {
 	}
 
 	// ---- exports --------------------------------------------------------------
+	// Exports are built from the SAME data and rules as the screen: loaded filters, view mode,
+	// quarter pill, "Show Zero Pending", allocation column, customer breakup and the stock summary.
 	_export_title() {
 		const sy = (this.data && this.data.supply_year) || '';
 		const q  = this.selected_quarter ? ` / ${_qlabel(this.selected_quarter)}` : '';
@@ -932,139 +941,349 @@ class DispatchOrderBalancePage {
 		return this._scoped_rows().filter(r => this.show_zero || r.pending_qty > 0);
 	}
 
+	_fname(ext) {
+		const part = (s) => String(s || '').replace(/[^\w-]+/g, '_');
+		const bits = [part(this.data.supply_year || 'all')];
+		if (this.selected_quarter) bits.push(part(_qlabel(this.selected_quarter)));
+		const f = this._loaded || {};
+		if (f.plant) bits.push(part(f.plant));
+		return `dispatch-order-balance-${bits.join('-')}.${ext}`;
+	}
+
+	// PO level rows of one customer: same grouping and order as the PO dialog on screen
+	_po_groups(rows) {
+		return Object.entries(_group(rows, r => r.po_no || '—')).map(([po_no, po_rows]) => ({
+			po_no, agg: _agg(po_rows), po_date: po_rows[0].po_date, plant: po_rows[0].plant,
+			dos: [...new Set(po_rows.map(r => r.dispatch_order))].join(', '),
+		})).sort((a, b) => (b.po_date || '').localeCompare(a.po_date || ''));
+	}
+
+	_export_model() {
+		const d = this.data, f = this._loaded || {};
+		const q_label = this.selected_quarter ? _qlabel(this.selected_quarter) : 'All Quarters';
+		const as_on = (d.stock_summary && d.stock_summary.as_on) || f.date || frappe.datetime.get_today();
+		const filters = [
+			['Ethanol Supply Year', d.supply_year || 'All'], ['Company', f.company || 'All'],
+			['Plant', f.plant || 'All'], ['Customer', f.customer || 'All'],
+			['Item', f.item_code || 'All'], ['P.O. No', f.po_no || 'All'],
+			['Quarter', q_label], ['View Mode', this.view_mode === 'quarter' ? 'By Quarter' : 'By Item'],
+			['Show Zero Pending', this.show_zero ? 'Yes' : 'No'], ['Stock As on Date', frappe.datetime.str_to_user(as_on)],
+		];
+
+		const sections = [];
+		if (this.view_mode === 'quarter') {
+			for (const q of this._visible_quarters()) {
+				const q_rows = this.by_q[q.key] || [];
+				if (!this.show_zero && _agg(q_rows).pending <= 0) continue;
+				const items = this._items_for_quarter(q, q_rows).map(e => Object.assign(e, { alloc: this._alloc_for(e.key, [q.key]) }));
+				sections.push({
+					title: q.quarter + (q.supply_year ? ` · ${q.supply_year}` : ''),
+					sub: q.start_date ? `${frappe.datetime.str_to_user(q.start_date)} → ${frappe.datetime.str_to_user(q.end_date)}` : '',
+					agg: _agg(q_rows), items,
+				});
+			}
+		} else {
+			const q_keys = this._visible_quarters().map(q => q.key);
+			let items = Object.entries(_group(this._scoped_rows(), r => r.item_code)).map(([ic, i_rows]) => ({
+				key: ic, label: i_rows[0].item_name || ic, rows: i_rows, agg: _agg(i_rows),
+			}));
+			if (!this.show_zero) items = items.filter(e => e.agg.pending > 0);
+			items.forEach(e => { e.alloc = this._alloc_for(e.key, q_keys); });
+			if (items.length) sections.push({ title: 'Item Summary', sub: q_label, agg: _agg(items.flatMap(e => e.rows)), items });
+		}
+
+		sections.forEach(s => {
+			s.items.forEach(e => {
+				e.customers = Object.entries(_group(e.rows, r => r.customer_name))
+					.map(([k, c]) => ({ label: k, rows: c, agg: _agg(c), pos: this._po_groups(c) }))
+					.filter(c => this.show_zero || c.agg.pending > 0);
+			});
+			s.total = _agg(s.items.flatMap(e => e.rows));
+			s.alloc_total = s.items.reduce((a, e) => a + (e.alloc || 0), 0);
+			s.has_alloc = s.items.some(e => e.alloc != null);
+		});
+
+		return {
+			filters, sections, as_on,
+			stock: (d.stock_summary && d.stock_summary.rows) || [],
+			generated: new Date().toLocaleString('en-GB'),
+			user: frappe.session.user_fullname || frappe.session.user || '',
+		};
+	}
+
 	async _export_excel() {
-		if (!this.data) { frappe.msgprint('Load data first.'); return; }
+		if (!this.data || !this.data.rows) { frappe.msgprint('Load data first.'); return; }
 		frappe.show_alert({ message:'Preparing Excel…', indicator:'blue' });
 		try { await _load_script('https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js'); }
 		catch(e) { frappe.msgprint('Could not load ExcelJS.'); return; }
 
+		const m = this._export_model();
 		const wb = new window.ExcelJS.Workbook();
-		const ws = wb.addWorksheet('Dispatch Balance');
-		const rows = this._export_rows();
+		const NF = '#,##0.000';
 		const THIN = { style:'thin', color:{ argb:'FFC8D4E4' } };
-		const B  = { top:THIN, left:THIN, bottom:THIN, right:THIN };
-		const Hf = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFEEF2FA' } };
-		const Pf = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFFFF0F0' } };
-		const Sf = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFEBF3FF' } };
+		const B = { top:THIN, left:THIN, bottom:THIN, right:THIN };
+		const fill = (argb) => ({ type:'pattern', pattern:'solid', fgColor:{ argb } });
+		// header colour, body colour  (same palette as the screen)
+		const COL = { alloc:['FFEADCFF','FFF7F2FF'], ord:['FFDDEEFF','FFF0F7FF'], supt:['FFD8F5E4','FFF0FFF5'], pend:['FFFFEBD9','FFFFF8F0'] };
+		const pendFont = (v) => ({ bold:true, color:{ argb: v > 0 ? 'FFC0392B' : v < 0 ? 'FFD35400' : 'FF27AE60' } });
+		const setup = (ws) => { ws.pageSetup = { orientation:'landscape', paperSize:9, fitToPage:true, fitToWidth:1, fitToHeight:0 }; };
+		const put = (ws, r, c, v, o = {}) => {
+			const x = ws.getCell(r, c); x.value = v;
+			if (o.font) x.font = o.font; if (o.fill) x.fill = o.fill; if (o.fmt) x.numFmt = o.fmt;
+			if (o.al) x.alignment = o.al; if (o.box) x.border = B; return x;
+		};
+		const head = (ws, ncols, title) => {
+			ws.mergeCells(1, 1, 1, ncols); put(ws, 1, 1, title, { font:{ bold:true, size:14, color:{ argb:'FF1B3D6E' } } });
+			ws.mergeCells(2, 1, 2, ncols); put(ws, 2, 1, `Generated: ${m.generated}${m.user ? '  |  By: ' + m.user : ''}`, { font:{ italic:true, size:9, color:{ argb:'FF6B7A8D' } } });
+		};
+		const num = (ws, r, c, v, o = {}) => put(ws, r, c, v == null ? '—' : v, Object.assign({ fmt:NF, box:true, al:{ horizontal:'right' } }, o));
 
-		const hdrs = ['Item','Item Code','Plant','Customer','Dispatch Order',
-			'P.O. No','P.O. Date','Fiscal Year','Quarter',
-			'Order Qty','Supplied Qty','Pending Qty','UOM'];
+		// ---------- sheet 1: summary exactly as on screen
+		const ws = wb.addWorksheet('Dispatch Balance'); setup(ws);
+		ws.columns = [{ width:40 }, { width:22 }, { width:18 }, { width:18 }, { width:18 }, { width:18 }];
+		head(ws, 6, this._export_title());
+		let r = 4;
+		ws.mergeCells(r, 1, r, 6); put(ws, r, 1, 'FILTERS APPLIED', { font:{ bold:true, color:{ argb:'FFC8DEFF' } }, fill:fill('FF1B3D6E') }); r++;
+		for (const [k, v] of m.filters) {
+			put(ws, r, 1, k, { font:{ bold:true }, fill:fill('FFF5F7FA'), box:true });
+			ws.mergeCells(r, 2, r, 6); put(ws, r, 2, v, { box:true, al:{ horizontal:'left' } });
+			for (let c = 3; c <= 6; c++) ws.getCell(r, c).border = B;
+			r++;
+		}
+		r++;
+		if (!m.sections.length) { put(ws, r, 1, 'No data for the selected filters.', { font:{ italic:true } }); r += 2; }
 
-		let r = 1;
-		ws.getRow(r).getCell(1).value = this._export_title();
-		ws.getRow(r).getCell(1).font  = { bold:true, size:13 };
-		ws.mergeCells(r, 1, r, hdrs.length);
-		r += 2;
-
-		const hr = ws.getRow(r);
-		hdrs.forEach((h, i) => {
-			const c = hr.getCell(i+1);
-			c.value = h; c.font = { bold:true }; c.fill = Hf; c.border = B;
-		});
-		r += 1;
-
-		for (const row of rows) {
-			const xr = ws.getRow(r); let c = 1;
-			xr.getCell(c++).value = row.item_name;
-			xr.getCell(c++).value = row.item_code;
-			xr.getCell(c++).value = row.plant;
-			xr.getCell(c++).value = row.customer_name;
-			xr.getCell(c++).value = row.dispatch_order;
-			xr.getCell(c++).value = row.po_no;
-			xr.getCell(c++).value = row.po_date ? frappe.datetime.str_to_user(row.po_date) : '';
-			xr.getCell(c++).value = row.fiscal_year || '';
-			xr.getCell(c++).value = _qlabel(row.quarter_key);
-			xr.getCell(c++).value = row.order_qty;
-			const sc = xr.getCell(c++); sc.value = row.supplied_qty; sc.fill = Sf;
-			const pc = xr.getCell(c++); pc.value = row.pending_qty;
-			if (row.pending_qty > 0) { pc.fill = Pf; pc.font = { bold:true, color:{ argb:'FFC0392B' } }; }
-			xr.getCell(c++).value = row.uom;
-			for (let cc = 1; cc <= hdrs.length; cc++) {
-				const cell = xr.getCell(cc);
-				if (typeof cell.value === 'number') cell.numFmt = '0.000';
-				cell.border = B;
+		for (const s of m.sections) {
+			ws.mergeCells(r, 1, r, 6);
+			put(ws, r, 1, `${s.title}${s.sub ? '   |   ' + s.sub : ''}   |   Ordered: ${_n(s.agg.order)}   Supplied: ${_n(s.agg.supplied)}   Pending: ${_n(s.agg.pending)}`,
+				{ font:{ bold:true, color:{ argb:'FFC8DEFF' } }, fill:fill('FF1B3D6E') }); r++;
+			if (!s.items.length) { put(ws, r, 1, 'No items.', { font:{ italic:true, color:{ argb:'FF6B7A8D' } } }); r += 2; continue; }
+			[['Item', null], ['Item Code', null], ['Allocated (KLR)', 'alloc'], ['Ordered', 'ord'], ['Supplied', 'supt'], ['Pending', 'pend']].forEach(([h, k], i) =>
+				put(ws, r, i + 1, h, { font:{ bold:true, color:{ argb:'FF36474F' } }, fill:fill(k ? COL[k][0] : 'FFE8EEF4'), box:true, al:{ horizontal: i < 2 ? 'left' : 'right' } }));
+			r++;
+			for (const e of s.items) {
+				put(ws, r, 1, e.label, { font:{ bold:true }, fill:fill('FFF5F7FA'), box:true });
+				put(ws, r, 2, e.key, { box:true, font:{ color:{ argb:'FF697884' } } });
+				num(ws, r, 3, e.alloc, { fill:fill(COL.alloc[1]) });
+				num(ws, r, 4, e.agg.order, { fill:fill(COL.ord[1]) });
+				num(ws, r, 5, e.agg.supplied, { fill:fill(COL.supt[1]) });
+				num(ws, r, 6, e.agg.pending, { fill:fill(COL.pend[1]), font:pendFont(e.agg.pending) });
+				r++;
 			}
-			r += 1;
+			const T = { font:{ bold:true } }, TF = fill('FFD8E5EF');
+			put(ws, r, 1, 'Total', Object.assign({ fill:TF, box:true }, T)); put(ws, r, 2, '', { fill:TF, box:true });
+			num(ws, r, 3, s.has_alloc ? s.alloc_total : null, Object.assign({ fill:TF }, T));
+			num(ws, r, 4, s.total.order, Object.assign({ fill:TF }, T)); num(ws, r, 5, s.total.supplied, Object.assign({ fill:TF }, T));
+			num(ws, r, 6, s.total.pending, { fill:TF, font:pendFont(s.total.pending) });
+			r += 2;
 		}
 
-		ws.columns.forEach((col, i) => { col.width = i < 9 ? 18 : 13; });
+		// Stock & Dispatch summary (as on the Stock As on Date)
+		ws.mergeCells(r, 1, r, 5);
+		put(ws, r, 1, `STOCK & DISPATCH — ${frappe.datetime.str_to_user(m.as_on)}`, { font:{ bold:true, color:{ argb:'FFC8DEFF' } }, fill:fill('FF1B3D6E') }); r++;
+		['Item', 'Item Code', 'Stock (KLR)', 'Dispatched', 'Balance (KLR)'].forEach((h, i) =>
+			put(ws, r, i + 1, h, { font:{ bold:true, color:{ argb:'FF3A4A60' } }, fill:fill('FFEEF2FA'), box:true, al:{ horizontal: i < 2 ? 'left' : 'right' } }));
+		r++;
+		if (!m.stock.length) { put(ws, r, 1, 'No data.', { font:{ italic:true } }); r++; }
+		for (const d of m.stock) {
+			const tot = d.item_code === 'TOTAL', bold = tot ? { bold:true } : {};
+			const bal = parseFloat(d.balance_qty) || 0, bf = tot ? FILLT() : null;
+			put(ws, r, 1, tot ? 'Total' : (d.item_name || d.item_code), { font:bold, box:true, fill:bf || undefined });
+			put(ws, r, 2, tot ? '' : d.item_code, { box:true, font:{ color:{ argb:'FF697884' } }, fill:bf || undefined });
+			num(ws, r, 3, d.stock_kl, { font:bold, fill:bf || undefined });
+			num(ws, r, 4, parseFloat(d.dispatch_qty) || 0, { font:bold, fill:bf || undefined });
+			num(ws, r, 5, d.balance_kl, { font:{ bold:true, color:{ argb: bal < 0 ? 'FFC0392B' : bal > 0 ? 'FF1E8449' : 'FF9AA3AF' } }, fill:bf || undefined });
+			r++;
+		}
+		function FILLT() { return fill('FFD8E5EF'); }
+
+		// ---------- sheet 2: drill-down  Quarter > Item > Customer > P.O.  (the customer and PO dialogs of the screen)
+		const wc = wb.addWorksheet('Customer & PO Drilldown'); setup(wc);
+		wc.properties.outlineProperties = { summaryBelow:false };
+		wc.columns = [{ width:20 }, { width:28 }, { width:32 }, { width:20 }, { width:13 }, { width:20 }, { width:16 }, { width:16 }, { width:16 }, { width:46 }];
+		head(wc, 10, this._export_title() + ' — Customer & PO Drilldown');
+		wc.mergeCells(3, 1, 3, 10); put(wc, 3, 1, m.filters.map(([k, v]) => `${k}: ${v}`).join('   |   '), { font:{ size:9 }, al:{ wrapText:true, vertical:'top' } }); wc.getRow(3).height = 30;
+		let c2 = 5;
+		['Quarter / Section', 'Item', 'Customer', 'P.O. No', 'P.O. Date', 'Plant', 'Ordered', 'Supplied', 'Pending', 'Dispatch Orders'].forEach((h, i) =>
+			put(wc, c2, i + 1, h, { font:{ bold:true }, fill:fill(i === 6 ? COL.ord[0] : i === 7 ? COL.supt[0] : i === 8 ? COL.pend[0] : 'FFEEF2FA'), box:true, al:{ horizontal: i >= 6 && i <= 8 ? 'right' : 'left' } }));
+		wc.views = [{ state:'frozen', ySplit:c2 }]; c2++;
+		const CF = fill('FFE8EEF4'), TF2 = fill('FFD8E5EF');
+		for (const s of m.sections) for (const e of s.items) {
+			if (!e.customers.length) continue;
+			for (const cu of e.customers) {
+				// customer row (summary)
+				[s.title, e.label, cu.label, '', '', '', null, null, null, ''].forEach((v, i) => { if (i < 6 || i === 9) put(wc, c2, i + 1, v, { box:true, fill:CF, font:{ bold:true } }); });
+				num(wc, c2, 7, cu.agg.order, { fill:CF, font:{ bold:true } }); num(wc, c2, 8, cu.agg.supplied, { fill:CF, font:{ bold:true } });
+				num(wc, c2, 9, cu.agg.pending, { fill:CF, font:pendFont(cu.agg.pending) });
+				c2++;
+				// PO rows (collapsible under the customer)
+				for (const po of cu.pos) {
+					[s.title, e.label, cu.label, po.po_no, po.po_date ? frappe.datetime.str_to_user(po.po_date) : '', po.plant].forEach((v, i) =>
+						put(wc, c2, i + 1, v, { box:true, font: i < 3 ? { color:{ argb:'FF8796A8' } } : undefined, al:{ indent: i === 3 ? 1 : 0 } }));
+					num(wc, c2, 7, po.agg.order, { fill:fill(COL.ord[1]) }); num(wc, c2, 8, po.agg.supplied, { fill:fill(COL.supt[1]) });
+					num(wc, c2, 9, po.agg.pending, { fill:fill(COL.pend[1]), font:pendFont(po.agg.pending) });
+					put(wc, c2, 10, po.dos, { box:true, font:{ size:9 }, al:{ wrapText:true, vertical:'top' } });
+					wc.getRow(c2).outlineLevel = 1; c2++;
+				}
+			}
+			const a = _agg(e.rows.filter(x => e.customers.some(cu => cu.label === x.customer_name)));
+			[s.title, e.label, 'Total (customers shown)', '', '', '', null, null, null, ''].forEach((v, i) => { if (i < 6 || i === 9) put(wc, c2, i + 1, v, { box:true, fill:TF2, font:{ bold:true } }); });
+			num(wc, c2, 7, a.order, { fill:TF2, font:{ bold:true } }); num(wc, c2, 8, a.supplied, { fill:TF2, font:{ bold:true } }); num(wc, c2, 9, a.pending, { fill:TF2, font:pendFont(a.pending) });
+			c2 += 2;
+		}
+		if (c2 === 6) put(wc, c2, 1, 'No customers for the selected filters.', { font:{ italic:true } });
+
+		// ---------- sheet 3: PO / dispatch-order level rows
+		const wp = wb.addWorksheet('PO Detail'); setup(wp);
+		const rows = this._export_rows();
+		const hdrs = ['Item','Item Code','Plant','Customer','Dispatch Order','P.O. No','P.O. Date','Fiscal Year','Quarter','Order Qty','Supplied Qty','Pending Qty','UOM'];
+		head(wp, hdrs.length, this._export_title() + ' — PO Detail');
+		wp.mergeCells(3, 1, 3, hdrs.length); put(wp, 3, 1, m.filters.map(([k, v]) => `${k}: ${v}`).join('   |   '), { font:{ size:9 } });
+		let p = 5;
+		hdrs.forEach((h, i) => put(wp, p, i + 1, h, { font:{ bold:true }, fill:fill('FFEEF2FA'), box:true, al:{ horizontal: i >= 9 && i <= 11 ? 'right' : 'left' } }));
+		wp.views = [{ state:'frozen', ySplit:p }]; p++;
+		for (const row of rows) {
+			[row.item_name, row.item_code, row.plant, row.customer_name, row.dispatch_order, row.po_no,
+				row.po_date ? frappe.datetime.str_to_user(row.po_date) : '', row.fiscal_year || '', _qlabel(row.quarter_key)]
+				.forEach((v, i) => put(wp, p, i + 1, v, { box:true }));
+			num(wp, p, 10, row.order_qty); num(wp, p, 11, row.supplied_qty, { fill:fill('FFEBF3FF') });
+			num(wp, p, 12, row.pending_qty, { font:pendFont(row.pending_qty), fill: row.pending_qty > 0 ? fill('FFFFF0F0') : undefined });
+			put(wp, p, 13, row.uom, { box:true }); p++;
+		}
+		wp.columns.forEach((col, i) => { col.width = i < 9 ? 20 : 14; });
+
 		const buf = await wb.xlsx.writeBuffer();
-		const sy = String(this.data.supply_year || 'all').replace(/[^\w-]+/g, '_');
-		_download_blob(buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-			`dispatch-order-balance-${sy}.xlsx`);
+		_download_blob(buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', this._fname('xlsx'));
 		frappe.show_alert({ message:'Excel downloaded!', indicator:'green' });
 	}
 
 	async _export_pdf() {
-		if (!this.data) { frappe.msgprint('Load data first.'); return; }
+		if (!this.data || !this.data.rows) { frappe.msgprint('Load data first.'); return; }
 		frappe.show_alert({ message:'Preparing PDF…', indicator:'blue' });
 		try {
 			await _load_script('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
 			await _load_script('https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js');
 		} catch(e) { frappe.msgprint('Could not load PDF libs.'); return; }
 
+		const m = this._export_model();
 		const { jsPDF } = window.jspdf;
 		const doc = new jsPDF({ orientation:'landscape', unit:'pt', format:'a4' });
-		const rows = this._export_rows();
-		const PW = doc.internal.pageSize.getWidth();
-		const PH = doc.internal.pageSize.getHeight();
+		const PW = doc.internal.pageSize.getWidth(), PH = doc.internal.pageSize.getHeight();
 		const M = 26, FH = 22;
 		let curY = M;
 
-		doc.setFont('helvetica','bold'); doc.setFontSize(13); doc.setTextColor(15,27,60);
-		doc.text(this._export_title(), M, curY+10); curY += 22;
-
-		const heads = ['Customer','Dispatch Order','Quarter','P.O. No','P.O. Date','Order Qty','Supplied Qty','Pending Qty','UOM'];
-
-		for (const [ic, i_rows] of Object.entries(_group(rows, r => r.item_code))) {
-			if (curY + 40 > PH - FH) { doc.addPage(); curY = M; }
-
-			doc.setFillColor(15,39,80); doc.rect(M, curY, PW-M*2, 15,'F');
-			doc.setFont('helvetica','bold'); doc.setFontSize(9); doc.setTextColor(220,235,255);
-			doc.text(`${i_rows[0].item_name}  (${ic})`, M+6, curY+10); curY += 18;
-
-			const body = i_rows.map(r => [r.customer_name, r.dispatch_order, _qlabel(r.quarter_key), r.po_no,
-				r.po_date ? frappe.datetime.str_to_user(r.po_date) : '',
-				_n(r.order_qty), _n(r.supplied_qty), _n(r.pending_qty), r.uom]);
-
-			const ta = _agg(i_rows);
-			body.push(['Total','','','','', _n(ta.order), _n(ta.supplied), _n(ta.pending), '']);
-
-			doc.autoTable({
-				head:[heads], body, startY:curY,
-				margin:{ left:M, right:M, bottom:M+FH },
+		const FILL = { alloc:[247,242,255], ord:[240,247,255], supt:[240,255,245], pend:[255,248,240] };
+		const HFILL = { alloc:[234,220,255], ord:[221,238,255], supt:[216,245,228], pend:[255,235,217] };
+		const pcol = (v) => (v > 0 ? [192,57,43] : v < 0 ? [211,84,0] : [39,174,96]);
+		const band = (text, rgb = [27,61,110], h = 16) => {
+			if (curY + h + 40 > PH - FH) { doc.addPage(); curY = M; }
+			doc.setFillColor(...rgb); doc.rect(M, curY, PW - M * 2, h, 'F');
+			doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); doc.setTextColor(200,222,255);
+			doc.text(text, M + 6, curY + h - 5); curY += h + 2;
+		};
+		const table = (opts) => {
+			doc.autoTable(Object.assign({ startY:curY, margin:{ left:M, right:M, bottom:M + FH }, theme:'grid',
 				styles:{ fontSize:7.5, cellPadding:3, font:'helvetica', textColor:[30,40,55] },
-				headStyles:{ fillColor:[238,242,250], textColor:[35,55,90], fontStyle:'bold', fontSize:7 },
-				didParseCell:(d) => {
-					const ri=d.row.index, ci=d.column.index, is_t=ri===body.length-1;
-					if (d.section==='body') {
-						if (is_t) { d.cell.styles.fontStyle='bold'; d.cell.styles.fillColor=[238,242,250]; }
-						if (ci===5) d.cell.styles.halign='right';
-						if (ci===6) { d.cell.styles.halign='right'; d.cell.styles.fillColor=[235,245,255]; }
-						if (ci===7) {
-							const v = parseFloat(d.cell.raw) || 0;
-							d.cell.styles.halign='right';
-							d.cell.styles.textColor = v>0?[192,57,43]:v<0?[200,90,0]:[30,132,73];
-							if (v>0) { d.cell.styles.fillColor=[255,240,240]; d.cell.styles.fontStyle='bold'; }
-						}
-					}
-				},
-				theme:'grid',
-			});
+				headStyles:{ fillColor:[238,242,250], textColor:[35,55,90], fontStyle:'bold', fontSize:7 } }, opts));
 			curY = doc.lastAutoTable.finalY + 12;
+		};
+
+		doc.setFont('helvetica','bold'); doc.setFontSize(13); doc.setTextColor(15,27,60);
+		doc.text(this._export_title(), M, curY + 10); curY += 16;
+		doc.setFont('helvetica','italic'); doc.setFontSize(7.5); doc.setTextColor(110,122,141);
+		doc.text(`Generated: ${m.generated}${m.user ? '  |  By: ' + m.user : ''}`, M, curY + 8); curY += 16;
+
+		// filters applied
+		band('FILTERS APPLIED');
+		const fb = [];
+		for (let i = 0; i < m.filters.length; i += 2) {
+			const a = m.filters[i], b = m.filters[i + 1] || ['', ''];
+			fb.push([a[0], a[1], b[0], b[1]]);
+		}
+		const lblW = 110, valW = (PW - M * 2 - lblW * 2) / 2;
+		table({ body:fb, columnStyles:{ 0:{ fontStyle:'bold', fillColor:[245,247,250], cellWidth:lblW }, 1:{ cellWidth:valW },
+			2:{ fontStyle:'bold', fillColor:[245,247,250], cellWidth:lblW }, 3:{ cellWidth:valW } } });
+
+		// summary tables, one per quarter (or one item summary)
+		if (!m.sections.length) { band('No data for the selected filters.', [120,130,145]); }
+		const heads = [['Item', 'Item Code', 'Allocated (KLR)', 'Ordered', 'Supplied', 'Pending']];
+		for (const s of m.sections) {
+			band(`${s.title}${s.sub ? '   |   ' + s.sub.replace('→', 'to') : ''}   |   Ordered: ${_n(s.agg.order)}   Supplied: ${_n(s.agg.supplied)}   Pending: ${_n(s.agg.pending)}`);
+			if (!s.items.length) {
+				doc.setFont('helvetica', 'italic'); doc.setFontSize(8); doc.setTextColor(110,122,141);
+				doc.text('No items.', M + 6, curY + 8); curY += 22; continue;
+			}
+			const body = s.items.map(e => [e.label, e.key, _kl(e.alloc), _n(e.agg.order), _n(e.agg.supplied), _n(e.agg.pending)]);
+			body.push(['Total', '', s.has_alloc ? _n(s.alloc_total) : '—', _n(s.total.order), _n(s.total.supplied), _n(s.total.pending)]);
+			table({ head:heads, body, columnStyles:{ 0:{ fontStyle:'bold', cellWidth:200 }, 1:{ textColor:[105,120,132] } },
+				didParseCell:(d) => {
+					const ci = d.column.index, key = ['alloc','ord','supt','pend'][ci - 2];
+					if (d.section === 'head' && key) { d.cell.styles.fillColor = HFILL[key]; d.cell.styles.halign = 'right'; }
+					if (d.section !== 'body') return;
+					const is_t = d.row.index === body.length - 1;
+					if (key) { d.cell.styles.halign = 'right'; d.cell.styles.fillColor = FILL[key]; }
+					if (ci === 5) { const v = parseFloat(d.cell.raw) || 0; d.cell.styles.textColor = pcol(v); d.cell.styles.fontStyle = 'bold'; }
+					if (is_t) { d.cell.styles.fontStyle = 'bold'; d.cell.styles.fillColor = [216,229,239]; }
+				} });
+		}
+
+		// stock & dispatch
+		if (m.stock.length) {
+			band(`STOCK & DISPATCH — ${frappe.datetime.str_to_user(m.as_on)}`);
+			const sb = m.stock.map(d => [d.item_code === 'TOTAL' ? 'Total' : (d.item_name || d.item_code), _kl(d.stock_kl), _n(d.dispatch_qty), _kl(d.balance_kl)]);
+			table({ head:[['Item', 'Stock (KLR)', 'Dispatched', 'Balance (KLR)']], body:sb, tableWidth:460,
+				didParseCell:(d) => {
+					if (d.column.index > 0) d.cell.styles.halign = 'right';
+					if (d.section !== 'body') return;
+					const src = m.stock[d.row.index];
+					if (src.item_code === 'TOTAL') { d.cell.styles.fontStyle = 'bold'; d.cell.styles.fillColor = [238,242,250]; }
+					if (d.column.index === 3) { const b = parseFloat(src.balance_qty) || 0; d.cell.styles.fontStyle = 'bold'; d.cell.styles.textColor = b < 0 ? [192,57,43] : b > 0 ? [30,132,73] : [154,163,175]; }
+				} });
+		}
+
+		// customer + PO drill-down (what the customer panel and the PO dialog show on screen)
+		const cust_sections = m.sections.filter(s => s.items.some(e => e.customers.length));
+		const dh = [['Customer / P.O. No', 'P.O. Date', 'Plant', 'Ordered', 'Supplied', 'Pending', 'Dispatch Orders']];
+		const dk = [null, null, null, 'ord', 'supt', 'pend', null];
+		for (const s of cust_sections) {
+			band(`CUSTOMER & PO DRILLDOWN — ${s.title}`, [35,75,133]);
+			const body = [], meta = [];
+			for (const e of s.items) {
+				if (!e.customers.length) continue;
+				body.push([{ content:`${e.label}  (${e.key})`, colSpan:7 }]); meta.push('item');
+				for (const cu of e.customers) {
+					body.push([cu.label, '', '', _n(cu.agg.order), _n(cu.agg.supplied), _n(cu.agg.pending), '']); meta.push('cust');
+					for (const po of cu.pos) {
+						body.push(['     ' + po.po_no, po.po_date ? frappe.datetime.str_to_user(po.po_date) : '', po.plant || '',
+							_n(po.agg.order), _n(po.agg.supplied), _n(po.agg.pending), po.dos]); meta.push('po');
+					}
+				}
+				const a = _agg(e.rows.filter(x => e.customers.some(cu => cu.label === x.customer_name)));
+				body.push(['Total', '', '', _n(a.order), _n(a.supplied), _n(a.pending), '']); meta.push('tot');
+			}
+			table({ head:dh, body, columnStyles:{ 0:{ cellWidth:165 }, 1:{ cellWidth:58 }, 2:{ cellWidth:90 }, 3:{ cellWidth:58 }, 4:{ cellWidth:58 }, 5:{ cellWidth:58 }, 6:{ fontSize:6.5 } },
+				didParseCell:(d) => {
+					const ci = d.column.index;
+					if (d.section === 'head') { if (dk[ci]) { d.cell.styles.fillColor = HFILL[dk[ci]]; d.cell.styles.halign = 'right'; } return; }
+					const kind = meta[d.row.index];
+					if (kind === 'item') { d.cell.styles.fontStyle = 'bold'; d.cell.styles.fillColor = [216,229,239]; return; }
+					if (dk[ci]) { d.cell.styles.halign = 'right'; d.cell.styles.fillColor = kind === 'po' ? FILL[dk[ci]] : HFILL[dk[ci]]; }
+					if (ci === 5) { d.cell.styles.textColor = pcol(parseFloat(d.cell.raw) || 0); d.cell.styles.fontStyle = 'bold'; }
+					if (kind === 'cust') { d.cell.styles.fontStyle = 'bold'; if (!dk[ci]) d.cell.styles.fillColor = [232,238,244]; }
+					if (kind === 'tot') { d.cell.styles.fontStyle = 'bold'; if (!dk[ci]) d.cell.styles.fillColor = [238,242,250]; }
+				} });
 		}
 
 		const tp = doc.internal.getNumberOfPages();
-		for (let p=1;p<=tp;p++) {
-			doc.setPage(p);
+		for (let pg = 1; pg <= tp; pg++) {
+			doc.setPage(pg);
 			doc.setDrawColor(225,230,238); doc.setLineWidth(0.4);
-			doc.line(M, PH-FH+2, PW-M, PH-FH+2);
+			doc.line(M, PH - FH + 2, PW - M, PH - FH + 2);
 			doc.setFont('helvetica','normal'); doc.setFontSize(7); doc.setTextColor(130,140,155);
-			doc.text(`Page ${p} of ${tp}`, PW-M, PH-FH+14, {align:'right'});
+			doc.text(this._export_title(), M, PH - FH + 14);
+			doc.text(`Page ${pg} of ${tp}`, PW - M, PH - FH + 14, { align:'right' });
 		}
-		const sy = String(this.data.supply_year || 'all').replace(/[^\w-]+/g, '_');
-		doc.save(`dispatch-order-balance-${sy}.pdf`);
+		doc.save(this._fname('pdf'));
 		frappe.show_alert({ message:'PDF downloaded!', indicator:'green' });
 	}
 }
