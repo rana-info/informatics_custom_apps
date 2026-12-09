@@ -1,0 +1,32 @@
+{
+ "content": null,
+ "creation": "2026-12-09 15:54:33.727170",
+ "docstatus": 0,
+ "doctype": "Page",
+ "idx": 0,
+ "modified": "2026-12-09 15:54:33.727170",
+ "modified_by": "Administrator",
+ "module": "RIPL Customized Apps",
+ "name": "related-party-balanc",
+ "owner": "Administrator",
+ "page_name": "related-party-balanc",
+ "roles": [
+  {
+   "role": "Master Admin"
+  },
+  {
+   "role": "System Manager"
+  },
+  {
+   "role": "Accounts Manager"
+  },
+  {
+   "role": "Accounts User"
+  }
+ ],
+ "script": null,
+ "standard": "Yes",
+ "style": null,
+ "system_page": 0,
+ "title": "Related Party Balance"
+}
