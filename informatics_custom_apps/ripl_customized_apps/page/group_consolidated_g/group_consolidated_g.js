@@ -3,6 +3,7 @@
 
 const API = "informatics_custom_apps.ripl_customized_apps.page.group_consolidated_g.group_consolidated_g";
 const ROOT_TYPES = ["Asset", "Liability", "Equity", "Income", "Expense"];
+const DEFAULT_PARENT_COMPANY = "Rana Group";
 
 const esc = (t) => frappe.utils.escape_html(String(t == null ? "" : t));
 
@@ -115,10 +116,10 @@ class GroupConsolidatedGL {
 				reqd: 1,
 				onchange: () => {
 					this.clear_multiselect(this.f.branch);
-					if (this.f.account) this.f.account.set_value("");
+					this.clear_multiselect(this.f.account);
 				},
 			},
-			frappe.defaults.get_user_default("Company")
+			DEFAULT_PARENT_COMPANY
 		);
 
 		this.mk(main, { fieldname: "from_date", label: __("From Date"), fieldtype: "Date", reqd: 1 }, fy_start);
@@ -130,25 +131,24 @@ class GroupConsolidatedGL {
 			fieldtype: "Select",
 			options: "\n" + ROOT_TYPES.join("\n"),
 			onchange: () => {
-				if (this.f.account) this.f.account.set_value("");
+				this.clear_multiselect(this.f.account);
 			},
 		});
 
-		const account_control = this.mk(main, {
+		// multi-select: one or more accounts / account groups of the parent company (optionally of one account type)
+		this.mk(main, {
 			fieldname: "account",
 			label: __("Account / Group"),
-			fieldtype: "Link",
-			options: "Account",
+			fieldtype: "MultiSelectList",
+			get_data: (txt) => {
+				const filters = {};
+				const company = this.f.parent_company.get_value();
+				const root_type = this.f.root_type.get_value();
+				if (company) filters.company = company;
+				if (root_type) filters.root_type = root_type;
+				return frappe.db.get_link_options("Account", txt || "", filters);
+			},
 		});
-
-		account_control.get_query = () => {
-			const filters = {};
-			const company = this.f.parent_company.get_value();
-			const root_type = this.f.root_type.get_value();
-			if (company) filters.company = company;
-			if (root_type) filters.root_type = root_type;
-			return { filters };
-		};
 
 		this.mk(main, {
 			fieldname: "branch",
@@ -205,7 +205,7 @@ class GroupConsolidatedGL {
 		this.f.from_date.set_value(fy_start);
 		this.f.to_date.set_value(frappe.datetime.get_today());
 		this.f.root_type.set_value("");
-		this.f.account.set_value("");
+		this.clear_multiselect(this.f.account);
 		this.clear_multiselect(this.f.branch);
 		this.clear_multiselect(this.f.segment);
 		this.f.refresh_cache.set_value(0);
@@ -303,7 +303,7 @@ class GroupConsolidatedGL {
 		const d = this.data;
 		const fmt_date = (x) => frappe.datetime.str_to_user(x);
 		const fl = this.last_filters || {};
-		const dim_count = ["branch", "segment", "section"].filter((k) => (fl[k] || []).length).length;
+		const dim_count = ["branch", "segment", "section", "account"].filter((k) => (fl[k] || []).length).length;
 
 		this.$bar.find(".gcg-bar-text").html(`
 			<b>${esc(fl.parent_company)}</b>

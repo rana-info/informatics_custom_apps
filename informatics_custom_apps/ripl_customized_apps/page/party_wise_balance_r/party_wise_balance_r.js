@@ -2,6 +2,7 @@
 
 const API = "informatics_custom_apps.ripl_customized_apps.page.party_wise_balance_r.party_wise_balance_r";
 const PARTY_TYPES = ["Supplier", "Customer", "Employee"];
+const DEFAULT_PARENT_COMPANY = "Rana Group";
 
 const esc = (t) => frappe.utils.escape_html(String(t == null ? "" : t));
 
@@ -113,10 +114,10 @@ class PartyWiseBalance {
 				reqd: 1,
 				onchange: () => {
 					this.clear_multiselect(this.f.branch);
-					if (this.f.account) this.f.account.set_value("");
+					this.clear_multiselect(this.f.account);
 				},
 			},
-			frappe.defaults.get_user_default("Company")
+			DEFAULT_PARENT_COMPANY
 		);
 
 		this.mk(main, { fieldname: "as_on_date", label: __("As on Date"), fieldtype: "Date", reqd: 1 }, frappe.datetime.get_today());
@@ -167,24 +168,24 @@ class PartyWiseBalance {
 			fieldtype: "Select",
 			options: "\nReceivable\nPayable",
 			onchange: () => {
-				if (this.f.account) this.f.account.set_value("");
+				this.clear_multiselect(this.f.account);
 			},
 		});
 
-		const account_control = this.mk(main, {
+		// multi-select: one or more accounts / account groups of the parent company (optionally Receivable / Payable only)
+		this.mk(main, {
 			fieldname: "account",
 			label: __("Account / Group"),
-			fieldtype: "Link",
-			options: "Account",
+			fieldtype: "MultiSelectList",
+			get_data: (txt) => {
+				const filters = {};
+				const company = this.f.parent_company.get_value();
+				const account_type = this.f.account_type.get_value();
+				if (company) filters.company = company;
+				if (account_type) filters.account_type = account_type;
+				return frappe.db.get_link_options("Account", txt || "", filters);
+			},
 		});
-		account_control.get_query = () => {
-			const filters = {};
-			const company = this.f.parent_company.get_value();
-			const account_type = this.f.account_type.get_value();
-			if (company) filters.company = company;
-			if (account_type) filters.account_type = account_type;
-			return { filters };
-		};
 
 		const checks = [
 			["include_head_office", "Head Office", 0],
@@ -219,7 +220,7 @@ class PartyWiseBalance {
 		this.f.as_on_date.set_value(frappe.datetime.get_today());
 		this.f.party_type.set_value("Supplier");
 		this.f.account_type.set_value("");
-		this.f.account.set_value("");
+		this.clear_multiselect(this.f.account);
 		["party", "branch", "segment"].forEach((k) => this.clear_multiselect(this.f[k]));
 		this.f.refresh_cache.set_value(0);
 	}
@@ -313,7 +314,7 @@ class PartyWiseBalance {
 	render_result(from_cache) {
 		const d = this.data;
 		const fl = this.last_filters || {};
-		const dim_count = ["party", "branch", "segment"].filter((k) => (fl[k] || []).length).length;
+		const dim_count = ["party", "branch", "segment", "account"].filter((k) => (fl[k] || []).length).length;
 
 		this.$bar.find(".pwb-bar-text").html(`
 			<b>${esc(fl.parent_company)}</b>
