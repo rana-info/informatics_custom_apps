@@ -16,6 +16,7 @@ const RELATIONSHIP_TYPES = [
 	"Manually Added",
 	"Account Based (No Party)",
 ];
+const DEFAULT_PARENT_COMPANY = "Rana Group";
 const TAIL_COLS = 3; // Receivable (Dr), Payable (Cr), Net Balance
 const MULTI_FILTERS = ["relationship_type", "represented_company", "branch", "segment", "extra_parties", "accounts"];
 
@@ -151,7 +152,7 @@ class RelatedPartyBalance {
 					this.clear_multiselect(this.f.accounts);
 				},
 			},
-			frappe.defaults.get_user_default("Company")
+			DEFAULT_PARENT_COMPANY
 		);
 
 		this.mk(main, { fieldname: "as_on_date", label: __("As on Date"), fieldtype: "Date", reqd: 1 }, frappe.datetime.get_today());
