@@ -54,13 +54,6 @@ PLANT_CFG = {
 # Plants to list even with no allocation and no production (exact Branch names)
 EXTRA_PLANTS = []
 
-# Fixed targets in litres per day. They REPLACE Ethanol Allocation for the matching plant.
-# (word found in the Branch name, litres per day); list order = chart order. Use [] to go back to Allocation only.
-FIXED_TARGETS = [
-    ("superior", 300000), ("louhka", 225000), ("karnal", 250000), ("belwara", 105000),
-    ("karimganj", 240000), ("eth", 90000), ("buttar", 315000),
-]
-
 # Fermenter table rows -> DMR row that feeds it. None = shows a dash (no per-fermenter source yet).
 FERMENTERS = {"rs": ["F.2", None, None, None], "rst": ["F.3", None, None, None]}
 
@@ -141,7 +134,7 @@ def _load_plan():
     ymap = {y.name: y for y in years}
     allocs = frappe.get_all(ALLOC_DT, fields=["name", "plant", "ethanol_supply_year"], order_by="creation asc")
     alloc_plants = {a.plant for a in allocs if a.plant}
-    plants = sorted(alloc_plants | _producing_plants() | set(EXTRA_PLANTS), key=lambda p: (_fixed(p)[0], p))
+    plants = sorted(alloc_plants | _producing_plants() | set(EXTRA_PLANTS))
     latest = {}                       # (plant, year) -> newest allocation (same rule as before: creation desc)
     for a in allocs:
         if a.plant and a.ethanol_supply_year in ymap:
@@ -193,20 +186,8 @@ def _plants(plan):
     return frappe.get_all("Branch", filters=filters, pluck="name", order_by="name")
 
 
-def _fixed(plant):
-    """(position, litres per day) from FIXED_TARGETS, matched on whole words of the Branch name."""
-    words = (plant or "").lower().split()
-    for i, (word, per_day) in enumerate(FIXED_TARGETS):
-        if word in words:
-            return i, per_day
-    return len(FIXED_TARGETS), None
-
-
 def _target(plan, plant, a, b):
     """Allocation (litres) prorated by the days of each quarter that fall inside [a, b]."""
-    fixed = _fixed(plant)[1]
-    if fixed:
-        return fixed * max(date_diff(b, a) + 1, 0)
     total = 0
     for s, e, per_day in plan["segs"].get(plant, []):
         lo, hi = max(getdate(s), a), min(getdate(e), b)
@@ -216,9 +197,6 @@ def _target(plan, plant, a, b):
 
 
 def _target_on(plan, plant, d):
-    fixed = _fixed(plant)[1]
-    if fixed:
-        return fixed
     return sum(pd for s, e, pd in plan["segs"].get(plant, []) if getdate(s) <= d <= getdate(e))
 
 
