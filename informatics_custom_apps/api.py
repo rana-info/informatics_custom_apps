@@ -452,3 +452,82 @@ def warehouse_query(doctype, txt, searchfield, start, page_len, filters):
         page_length=page_len,
         as_list=True,
     )
+    
+    
+   
+@frappe.whitelist()
+def make_purchase_invoice(master, Items):
+    try:
+        invoice = frappe.new_doc("Purchase Invoice")
+        invoice.company = master.get("company")
+        invoice.set_posting_time = 1
+        invoice.supplier = master.get("supplier")
+        invoice.bill_no = master.get("bill_no")
+        invoice.cost_center = master.get("cost_center")
+        invoice.posting_date = master.get("posting_date")
+        invoice.branch = master.get("plant")
+        invoice.bill_date = master.get("bill_date")
+        invoice.custom_transport = master.get("custom_transport")
+        invoice.custom_loading_unloading = master.get("custom_loading_unloading")
+        invoice.segment = master.get("segment")
+
+        tds_category = frappe.db.get_value("Supplier", invoice.supplier, "tax_withholding_category")
+        if tds_category:
+            invoice.apply_tds = 1
+            invoice.tax_withholding_category = tds_category
+            invoice.tax_category = "In-State"
+        if invoice.tax_category == "In-State":
+            invoice.taxes_and_charges = "In State - Freight On Bill - SFGPL"
+
+        remarks = []
+        for item in Items:
+            item_code = item.get("name")
+            item_name, stock_uom = frappe.db.get_value("Item", {"item_code": item_code}, ["item_name", "stock_uom"]) or (None, None)
+            remark = (item.get("custom_remarks") or "").strip()
+            remarks.append(remark)
+            invoice.append("items", {
+                "item_code": item_code,
+                "uom": stock_uom,
+                "qty": item.get("qty"),
+                "rate": item.get("rate"),
+                "custom_cane_type": item.get("cane_type"),
+                "custom_remarks": remark,
+                "warehouse": master.get("warehouse"),
+                "segment": master.get("segment"),
+                "description": f"{item_name} From  Date: {item.get('from_date')} To Date : {item.get('to_date')}",
+            })
+
+        invoice.flags.ignore_permissions = True
+        invoice.insert(ignore_permissions=True)
+
+        needs_reload = False
+        for row, remark in zip(invoice.items, remarks):
+            if remark and row.custom_remarks != remark:
+                frappe.db.set_value("Purchase Invoice Item", row.name, "custom_remarks", remark, update_modified=False)
+                needs_reload = True
+        if needs_reload:
+            invoice.reload()
+
+        invoice.submit()
+
+        for row, remark in zip(invoice.items, remarks):
+            if remark and frappe.db.get_value("Purchase Invoice Item", row.name, "custom_remarks") != remark:
+                frappe.db.set_value("Purchase Invoice Item", row.name, "custom_remarks", remark, update_modified=False)
+
+        frappe.db.commit()
+        return {"status": "success", "message": "Purchase Invoice Created", "docname": invoice.name}
+
+    except Exception as e:
+        frappe.log_error(frappe.get_traceback(), "Purchase Invoice Creation Error")
+        frappe.local.response["Purchase Invoice"] = "Not Created Purchase Invoice"
+        return {"status": "error", "message": str(e)}
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
