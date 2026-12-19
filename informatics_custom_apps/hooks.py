@@ -199,6 +199,10 @@ doc_events["Stock Entry"]["on_submit"] = (
     "informatics_custom_apps.customizations.segment_reallocation.on_stock_entry_submit"
 )
 
+doc_events["Stock Entry"]["on_cancel"] = (
+    "informatics_custom_apps.customizations.segment_reallocation.on_stock_entry_cancel"
+)
+
 PREVENT_INDIVIDUAL_CANCEL = (
     "informatics_custom_apps.ripl_customized_apps.doctype.zzbulk_leave_encashment.zzbulk_leave_encashment.prevent_individual_cancellation"
 )
