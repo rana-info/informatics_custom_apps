@@ -1193,19 +1193,33 @@ class PurchaseManagementSystem(Document):
         if not self.new_vehicle_no:
             frappe.throw("New Vehicle Number is required.")
 
-        self.update_field_on_related_docs(
-            field_map_ge={
-                "vehicle_number": self.new_vehicle_no,
-                "vehicle": self.new_vehicle_no,
-            },
-            field_map_weighment={
-                "vehicle_number": self.new_vehicle_no,
-                "vehicle": self.new_vehicle_no,
-            },
-            field_map_pr={
-                "vehicle_no": self.new_vehicle_no,
-            },
-        )
+        gate_entry_doc = self.get_gate_entry_doc()
+        if gate_entry_doc.vehicle_owner == "Company Owned":
+            self.update_field_on_related_docs(
+                field_map_ge={
+                    "vehicle_number": self.new_vehicle_no,
+                    "vehicle": self.new_vehicle_no,
+                },
+                field_map_weighment={
+                    "vehicle_number": self.new_vehicle_no,
+                    "vehicle": self.new_vehicle_no,
+                },
+                field_map_pr={
+                    "vehicle_no": self.new_vehicle_no,
+                },
+            )
+        else:
+            self.update_field_on_related_docs(
+                field_map_ge={
+                    "vehicle_number": self.new_vehicle_no,
+                },
+                field_map_weighment={
+                    "vehicle_number": self.new_vehicle_no,
+                },
+                field_map_pr={
+                    "vehicle_no": self.new_vehicle_no,
+                },
+            )
 
         for pr_name in self.get_linked_pr_names():
             qi_names = frappe.get_all(

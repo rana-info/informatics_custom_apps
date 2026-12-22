@@ -18,12 +18,13 @@ class WaterBalanceLogBook(Document):
             {
                 "date": self.date,
                 "plant": self.plant,
+                "segment":self.segment
             }
         )
 
         if exists and self.get("__islocal"):
             frappe.throw(
-                "Water Balance Log Book already exists for this date and plant."
+                "Water Balance Log Book already exists for this date,plant and segment."
             )
 
     def calculate_values(self):
