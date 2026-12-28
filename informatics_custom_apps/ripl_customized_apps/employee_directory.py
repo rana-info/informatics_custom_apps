@@ -34,14 +34,24 @@ def normalize_email(value):
 
 def setup_employee_directory():
     for role_name in ("Employee Directory User", "Employee Directory Manager"):
-        if not frappe.db.exists("Role", role_name):
-            frappe.get_doc(
-                {
-                    "doctype": "Role",
-                    "role_name": role_name,
-                    "desk_access": 1,
-                }
-            ).insert(ignore_permissions=True)
+        if frappe.db.exists("Role", role_name):
+            role = frappe.get_doc("Role", role_name)
+            role.remove_roles()
+            frappe.delete_doc(
+                "Role",
+                role_name,
+                force=True,
+                ignore_permissions=True,
+                delete_permanently=True,
+            )
+
+    page_name = "employee-email-directory"
+    if frappe.db.exists("Page", page_name):
+        page = frappe.get_doc("Page", page_name)
+        allowed_roles = ["HR Manager", "HR User"]
+        if [row.role for row in page.roles] != allowed_roles:
+            page.set("roles", [{"role": role_name} for role_name in allowed_roles])
+            page.save(ignore_permissions=True)
 
     custom_field = frappe.db.get_value(
         "Custom Field",
@@ -112,7 +122,8 @@ def validate_employee_directory_emails(doc, method=None):
 def _require_directory_access():
     if frappe.session.user == "Administrator":
         return
-    if not frappe.has_permission("Employee", "read"):
+    has_hr_role = frappe.has_role("HR User") or frappe.has_role("HR Manager")
+    if not has_hr_role or not frappe.has_permission("Employee", "read"):
         frappe.throw(_("You do not have permission to view the Employee Directory."), frappe.PermissionError)
 
 
