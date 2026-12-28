@@ -90,6 +90,7 @@ frappe.ui.form.on("zzLeaves Adjustment Tool", {
                                             row.leave_type = item.leave_type;
                                             row.leave_allocation = item.leave_allocation;
                                             row.current_leave_balance = item.current_leave_balance;
+                                            row.leaves_taken = item.leaves_taken;
                                         });
                                     } else {
                                         frappe.msgprint(__("No Leave Allocations (Earned Leave / Sick Leave-Sugar) found for selected employees."));
@@ -132,6 +133,7 @@ frappe.ui.form.on("zzLeaves Adjustment Tool", {
                                 row.leave_type = item.leave_type;
                                 row.leave_allocation = item.leave_allocation;
                                 row.current_leave_balance = item.current_leave_balance;
+                                row.leaves_taken = item.leaves_taken;
                             });
                         } else {
                             frappe.msgprint(__("No Leave Allocations (Earned Leave / Sick Leave-Sugar) found for active employees of the selected Company and Plant."));

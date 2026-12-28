@@ -10,6 +10,7 @@
   "employee_name",
   "leave_type",
   "current_leave_balance",
+  "leaves_taken",
   "additional_leaves",
   "leave_allocation",
   "status",
@@ -92,13 +93,20 @@
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "Additional Leaves"
+  },
+  {
+   "fieldname": "leaves_taken",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Leaves Taken",
+   "read_only": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-11-10 14:28:33.867258",
+ "modified": "2026-12-28 13:00:53.614825",
  "modified_by": "Administrator",
  "module": "RIPL Customized Apps",
  "name": "zzLeaves Data",
