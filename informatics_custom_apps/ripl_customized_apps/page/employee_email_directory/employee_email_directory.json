@@ -1,0 +1,22 @@
+{
+ "content": null,
+ "creation": "2026-12-28 10:38:16.748",
+ "doctype": "Page",
+ "idx": 0,
+ "modified": "2026-12-28 10:38:16.748",
+ "modified_by": "Administrator",
+ "module": "RIPL Customized Apps",
+ "name": "employee-email-directory",
+ "owner": "Administrator",
+ "page_name": "employee-email-directory",
+ "roles": [
+  {"role": "Employee Directory User"},
+  {"role": "Employee Directory Manager"},
+  {"role": "HR Manager"},
+  {"role": "HR User"},
+  {"role": "Master Admin"}
+ ],
+ "standard": "Yes",
+ "system_page": 0,
+ "title": "Employee Email Directory"
+}

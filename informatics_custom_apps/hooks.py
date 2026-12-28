@@ -33,6 +33,12 @@ app_include_js = [
     "/assets/informatics_custom_apps/js/common_warehouse.js"
 ]
 
+awesomebar_search = [
+    "informatics_custom_apps.ripl_customized_apps.employee_directory.awesomebar_results"
+]
+
+after_migrate = "informatics_custom_apps.ripl_customized_apps.employee_directory.setup_employee_directory"
+
 # include js, css files in header of web template
 # web_include_css = "/assets/informatics_custom_apps/css/informatics_custom_apps.css"
 # web_include_js = "/assets/informatics_custom_apps/js/informatics_custom_apps.js"
@@ -188,6 +194,10 @@ doc_events = {
     "Warehouse": {
         "on_update": CLEAR_CAPITAL_WAREHOUSE_CACHE
     },
+}
+
+doc_events["Employee"] = {
+    "validate": "informatics_custom_apps.ripl_customized_apps.employee_directory.validate_employee_directory_emails"
 }
 
 doc_events["Purchase Order"]["validate"] = [
