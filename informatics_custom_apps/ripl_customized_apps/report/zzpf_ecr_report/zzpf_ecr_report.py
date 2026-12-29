@@ -86,7 +86,14 @@ def get_data(filters):
             fields=["salary_component", "amount", "parentfield"]
         )
 
+        vpf_amount = 0
+
         for sd in salary_details:
+            # VPF: match on the exact Salary Component name
+            if sd.parentfield == "deductions" and sd.salary_component == "Voluntary PF":
+                vpf_amount += flt(sd.amount)
+                continue
+
             sc = frappe.get_value(
                 "Salary Component",
                 sd.salary_component,
@@ -100,6 +107,10 @@ def get_data(filters):
                 row["employee_pension_amount"] = flt(sd.amount)
             if sc.get("custom_employee_pf"):
                 row["employee_pf"] = flt(sd.amount)
+
+        # add VPF to PF; if checked
+        if filters.get("include_vpf"):
+            row["pf_12_per"] += vpf_amount
 
         data.append(row)
 
