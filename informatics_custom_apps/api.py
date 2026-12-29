@@ -470,6 +470,7 @@ def make_purchase_invoice(master, Items):
         invoice.custom_transport = master.get("custom_transport")
         invoice.custom_loading_unloading = master.get("custom_loading_unloading")
         invoice.segment = master.get("segment")
+        invoice.remarks = master.get("remarks")
 
         tds_category = frappe.db.get_value("Supplier", invoice.supplier, "tax_withholding_category")
         if tds_category:
