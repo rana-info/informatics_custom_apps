@@ -344,6 +344,26 @@ def get_employee_leave_data(company, branch, leave_period=None, from_date=None, 
     emp_ids = list(emp_name_map.keys())
 
     target_leave_types = ["Earned Leave", "Sick Leave-Sugar"]
+    leaves_taken_map = {}
+
+    if from_date and to_date:
+        leave_applications = frappe.get_all(
+            "Leave Application",
+            filters={
+                "employee": ["in", emp_ids],
+                "leave_type": ["in", target_leave_types],
+                "status": "Approved",
+                "docstatus": 1,
+                "from_date": ["<=", to_date],
+                "to_date": [">=", from_date]
+            },
+            fields=["employee", "leave_type", "sum(total_leave_days) as leaves_taken"],
+            group_by="employee, leave_type"
+        )
+        leaves_taken_map = {
+            (application.employee, application.leave_type): frappe.utils.flt(application.leaves_taken or 0)
+            for application in leave_applications
+        }
 
     alloc_filters = {
         "employee": ["in", emp_ids],
@@ -365,6 +385,7 @@ def get_employee_leave_data(company, branch, leave_period=None, from_date=None, 
     seen = set()
     result = []
     today = frappe.utils.nowdate()
+    precision = int(frappe.db.get_single_value("System Settings", "float_precision") or 2)
 
     for alloc in allocations:
         key = (alloc.employee, alloc.leave_type)
@@ -386,17 +407,21 @@ def get_employee_leave_data(company, branch, leave_period=None, from_date=None, 
                 current_leave_balance = 0
 
             # Format as string so "0" explicitly shows in the grid (Data field, not Float)
-            precision = frappe.db.get_single_value("System Settings", "float_precision") or 2
             balance_str = f"{current_leave_balance:.{int(precision)}f}".rstrip("0").rstrip(".")
             if not balance_str or balance_str == "-":
                 balance_str = "0"
+            leaves_taken = leaves_taken_map.get(key, 0)
+            leaves_taken_str = f"{leaves_taken:.{precision}f}".rstrip("0").rstrip(".")
+            if not leaves_taken_str or leaves_taken_str == "-":
+                leaves_taken_str = "0"
 
             result.append({
                 "employee": alloc.employee,
                 "employee_name": emp_name_map.get(alloc.employee),
                 "leave_type": alloc.leave_type,
                 "leave_allocation": alloc.name,
-                "current_leave_balance": balance_str
+                "current_leave_balance": balance_str,
+                "leaves_taken": leaves_taken_str
             })
 
     return result

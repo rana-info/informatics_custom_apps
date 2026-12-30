@@ -2,7 +2,7 @@
 # For license information, please see license.txt
 
 import frappe
-from frappe.utils import flt
+from frappe.utils import flt, getdate
 
 def execute(filters=None):
     # Handle case when report loads without filters
@@ -38,7 +38,8 @@ def get_data(filters):
     # Query salary slips within filter range
     salary_slips = frappe.db.sql("""
         SELECT 
-            name, employee, employee_name, branch, gross_pay, total_working_days, payment_days
+            name, employee, employee_name, branch, gross_pay, total_working_days, payment_days,
+            start_date, end_date, leave_without_pay, absent_days
         FROM `tabSalary Slip`
         WHERE docstatus = 1
         AND branch = %s
@@ -66,18 +67,25 @@ def get_data(filters):
             "amount"
         ) or 0
 
+        # NCP days: for new joiners, ignore the days before joining
+        doj = employee.date_of_joining
+        if doj and getdate(slip.start_date) < getdate(doj) <= getdate(slip.end_date):
+            ncp_days = flt(slip.leave_without_pay) + flt(slip.absent_days)
+        else:
+            ncp_days = flt(slip.total_working_days) - flt(slip.payment_days)
+
         row = {
-		"employee_name": slip.employee_name,
-		"provident_fund_account": employee.provident_fund_account,
-		"gross_pay": flt(slip.gross_pay),
-		"payment_absent_days": flt(slip.total_working_days) - flt(slip.payment_days),
-		"pf_salary": min(flt(basic_salary), plant.pf_ceiling_limit),
-		"pension_salary": min(flt(basic_salary), plant.pf_ceiling_limit),
-		"edli": min(flt(basic_salary), plant.pf_ceiling_limit),
-		"pf_12_per": 0,
-		"employee_pension_amount": 0,
-		"employee_pf": 0,
-		}
+            "employee_name": slip.employee_name,
+            "provident_fund_account": employee.provident_fund_account,
+            "gross_pay": flt(slip.gross_pay),
+            "payment_absent_days": ncp_days,
+            "pf_salary": min(flt(basic_salary), plant.pf_ceiling_limit),
+            "pension_salary": min(flt(basic_salary), plant.pf_ceiling_limit),
+            "edli": min(flt(basic_salary), plant.pf_ceiling_limit),
+            "pf_12_per": 0,
+            "employee_pension_amount": 0,
+            "employee_pf": 0,
+        }
 
 
         salary_details = frappe.db.get_all(
@@ -86,7 +94,14 @@ def get_data(filters):
             fields=["salary_component", "amount", "parentfield"]
         )
 
+        vpf_amount = 0
+
         for sd in salary_details:
+            # VPF: match on the exact Salary Component name
+            if sd.parentfield == "deductions" and sd.salary_component == "Voluntary PF":
+                vpf_amount += flt(sd.amount)
+                continue
+
             sc = frappe.get_value(
                 "Salary Component",
                 sd.salary_component,
@@ -100,6 +115,10 @@ def get_data(filters):
                 row["employee_pension_amount"] = flt(sd.amount)
             if sc.get("custom_employee_pf"):
                 row["employee_pf"] = flt(sd.amount)
+
+        # add VPF to PF; if checked
+        if filters.get("include_vpf"):
+            row["pf_12_per"] += vpf_amount
 
         data.append(row)
 

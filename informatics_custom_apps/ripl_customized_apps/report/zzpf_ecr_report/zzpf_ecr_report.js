@@ -22,6 +22,12 @@ frappe.query_reports["zzPF ECR Report"] = {
             "fieldtype": "Date",
             "reqd":1
         },
+        {
+            fieldname: "include_vpf",
+            label: __("Include VPF"),
+            fieldtype: "Check",
+            default: 0
+        }
     ],
     onload: function(report) {
 		let csv_button = report.page.add_inner_button(__("Download ECR File"), function() {
